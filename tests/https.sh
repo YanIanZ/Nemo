@@ -44,6 +44,12 @@ cmp "$tmp/expected" "$tmp/sni"
 test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' "$url")" = 405
 head -c 4097 /dev/zero >"$tmp/large"
 test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' --data-binary "@$tmp/large" "$url")" = 413
+base=${url%/growtopia/server_data.php}
+test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' "$base/player/growid/checktoken")" = 307
+"${curl_qa[@]}" -D "$tmp/redirect" -o /dev/null "$base/player/growid/checktoken"
+rg -qi '^location: /player/growid/validate/checktoken' "$tmp/redirect"
+test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' -X POST "$base/player/growid/validate/checktoken")" = 401
+"${curl_qa[@]}" -f "$base/player/validate/close" | rg -Fq 'window.close();'
 kill -INT "$pid"
 wait "$pid"
 pid=
