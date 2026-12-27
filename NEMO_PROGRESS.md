@@ -25,3 +25,11 @@ Shield burst/refill and overload recovery tests passed. tests/https.sh passed
 for discovery, SNI, redirect, oversized form, 16-request reuse, failed batch
 rollback, successful two-identity rotation and SIGTERM. Clippy passed with
 warnings denied. Rotation uses the original config paths.
+
+## Kelp contract
+
+tests/kelp_qa.py ../Kelp/target passed with local binaries (checkout ffcd159
+with local edits, not a clean revision guarantee). Verified discovery, denial,
+registration, login, ticket replay rejection, rotating refresh, stale-cookie
+recovery and independent ENet world mode through map and OnSpawn. Synthetic
+catalog only. No stock client, playable rendering or multiplayer claim.

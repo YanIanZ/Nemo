@@ -19,3 +19,7 @@
   control, header limits, reset budgets, GOAWAY and WebView ALPN tests first.
 * Sentinel shutdown counters cover the edge. Still need latency distributions,
   live private diagnostics, load measurements, fuzzing and restart drills.
+* Kelp listener.rs serializes control transactions and allows ten seconds.
+  Nemo bounds handler work at five seconds. A registration may persist if the
+  follow-up login times out. No automatic retries. Agree on typed busy outcomes
+  and a cancellation contract before increasing concurrency.

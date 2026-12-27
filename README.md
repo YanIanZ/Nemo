@@ -81,3 +81,9 @@ Failure retains the previous set. Restart to change paths or domain names.
 SIGINT or SIGTERM stops admission and drains HTTP work. Shutdown emits local
 Sentinel metrics, including the earliest remaining certificate lifetime sampled
 at load. No HTTP metrics endpoint is exposed.
+
+For disposable Unix integration run `python3 -B tests/kelp_qa.py ../Kelp/target`
+after building Nemo and the local Kelp QA server, enet_host and enet_client.
+This launches both services on ephemeral loopback ports with a synthetic
+six-byte catalog, verifies discovery and runs the saved-world regression.
+It exercises packet delivery only. No stock client or player database is used.

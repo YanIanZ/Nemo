@@ -47,6 +47,7 @@ pub fn saved_session(headers: &hyper::HeaderMap) -> Option<&str> {
 
 pub struct Gateway {
     socket: PathBuf,
+    worker: tokio::sync::Semaphore,
     form_token: String,
 }
 
@@ -54,6 +55,7 @@ impl Gateway {
     pub fn new(socket: PathBuf) -> Self {
         Self {
             socket,
+            worker: tokio::sync::Semaphore::new(1),
             form_token: rand::rngs::OsRng
                 .sample_iter(Alphanumeric)
                 .take(48)
@@ -107,16 +109,21 @@ impl Gateway {
         {
             return Err(StatusCode::BAD_REQUEST);
         }
-        match form.get("type").map(|value| value.as_ref()) {
-            Some("reg") => {
-                self.control(1, name, password)
-                    .await
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-                    .ok_or(StatusCode::UNAUTHORIZED)?;
-            }
-            Some("log") => {}
-            _ => return Err(StatusCode::BAD_REQUEST),
+        let action = form.get("type").map(|value| value.as_ref());
+        if !matches!(action, Some("reg" | "log")) {
+            return Err(StatusCode::BAD_REQUEST);
         }
+        let _permit = self
+            .worker
+            .try_acquire()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if action == Some("reg") {
+            self.control(1, name, password)
+                .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+                .ok_or(StatusCode::UNAUTHORIZED)?;
+        }
+
         self.control(3, name, password)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -127,6 +134,10 @@ impl Gateway {
         let token = token
             .filter(|value| cookie_safe(value))
             .ok_or(StatusCode::UNAUTHORIZED)?;
+        let _permit = self
+            .worker
+            .try_acquire()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         self.control(4, &[], token.as_bytes())
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -150,17 +161,29 @@ impl Gateway {
         if length == 0 {
             return Ok(None);
         }
-        if op == 1 && length == 1 {
+        if op == 1 {
+            if length != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid registration acknowledgement",
+                ));
+            }
             return Ok(Some(LoginResult {
                 ticket: String::new(),
                 refresh: None,
             }));
         }
         let ticket = Self::read_token(&mut stream, length).await?;
+        if ticket.as_bytes() == password {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid game ticket",
+            ));
+        }
         let refresh = if matches!(op, 3 | 4) {
             let length = stream.read_u8().await?;
             let token = Self::read_token(&mut stream, length).await?;
-            if !cookie_safe(&token) {
+            if !cookie_safe(&token) || token == ticket || token.as_bytes() == password {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid browser session",
@@ -198,5 +221,49 @@ impl Gateway {
             io::ErrorKind::Unsupported,
             "Unix control socket unavailable",
         ))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn malformed_control_responses_fail_closed() {
+        // Private temporary directory, independent of any running Kelp.
+        let root = std::env::temp_dir().join(format!("nemo-{}", rand::random::<u64>()));
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let socket = root.join("qa");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let gateway = Gateway::new(socket.clone());
+        for (op, reply) in [
+            (1, &b"\x02ok"[..]),
+            (3, b"\x01a\x01a"),
+            (3, b"\x01a\x01;"),
+            (3, b"\x01a\x03x"),
+            (4, b"\x03old\x03new"),
+            (4, b"\x03new\x03old"),
+        ] {
+            let peer = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 6];
+                stream.read_exact(&mut request).await.unwrap();
+                stream.write_all(reply).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(gateway.control(op, b"", b"old"), peer);
+            assert!(result.is_err());
+        }
+        let _permit = gateway.worker.try_acquire().unwrap();
+        assert!(matches!(
+            gateway.resume(Some("old")).await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        ));
+        std::fs::remove_file(socket).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }

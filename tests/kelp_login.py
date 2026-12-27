@@ -25,6 +25,12 @@ def main():
     cookies = CookieJar()
     http = build_opener(ProxyHandler({}), HTTPSHandler(context=context), HTTPCookieProcessor(cookies))
     endpoint = args.url.rstrip("/")
+    with http.open(endpoint + "/growtopia/server_data.php", b"", timeout=8) as response:
+        records = response.read().decode("ascii").splitlines()
+        assert records[-1] == "RTENDMARKERBS1001"
+        discovery = dict(line.split("|", 1) for line in records[:-1])
+        assert discovery["server"] == "127.0.0.1" and discovery["port"] == args.udp_port
+        assert discovery["loginurl"] == urlsplit(endpoint).netloc
     with http.open(endpoint + "/player/login/dashboard", timeout=8) as response:
         page = response.read()
     match = re.search(rb'name="_token" value="([a-zA-Z0-9]+)"', page)

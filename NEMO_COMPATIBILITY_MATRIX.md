@@ -18,4 +18,4 @@ and rust/src/http/{aio,app,stages}.rs. Scope is behavior only.
 | DNS | Narrow and full DoH disabled. Resolver policy required before forwarding. |
 | Operations | JSON config and signals. No legacy env/config.txt precedence, proxy chain, firewall or capture download. |
 | Observability | Sentinel aggregate report, bounded auth trace. No request payload capture. |
-| Game | Independent ENet test exists. Native protocol 228 vs 230, rendering, reconnect and two players remain gates. |
+| Game | Disposable ENet QA passed through map and OnSpawn. Native protocol 228 vs 230, rendering, reconnect and two players remain gates. |
