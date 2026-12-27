@@ -50,6 +50,35 @@
   button[value="reg"] { background: #245e77; color: #f0f9ff; }
   button:hover { border-color: #ffda81; }
   small { font-size: .8rem; color: #c4dce7; }
+  [hidden] { display: none !important; }
+  .waiting {
+    display: grid;
+    justify-items: center;
+    gap: 16px;
+    padding: 16px 0;
+    text-align: center;
+    color: #f0f9ff;
+  }
+  .waiting p { margin: 0; font-size: 18px; font-weight: 700; }
+  .spinner { position: relative; width: 48px; height: 48px; animation: turn 960ms steps(8) infinite; }
+  .spinner span {
+    position: absolute;
+    inset: 0;
+    transform: rotate(calc(var(--i) * 45deg));
+    opacity: calc(.24 + var(--i) * .106);
+  }
+  .spinner span::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: calc(50% - 2px);
+    width: 4px;
+    height: 10px;
+    border-radius: 2px;
+    background: #d6f1fa;
+  }
+  @keyframes turn { to { transform: rotate(1turn); } }
+  @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
   @media (max-height: 420px) {
     body { place-items: start center; }
     main { padding: 16px; }
@@ -82,6 +111,36 @@
       <button type="submit" name="type" value="reg">Create account</button>
     </div>
   </form>
+  <div class="waiting" role="status" aria-live="polite" hidden>
+    <div class="spinner" aria-hidden="true">
+      <span style="--i:0"></span><span style="--i:1"></span>
+      <span style="--i:2"></span><span style="--i:3"></span>
+      <span style="--i:4"></span><span style="--i:5"></span>
+      <span style="--i:6"></span><span style="--i:7"></span>
+    </div>
+    <p></p>
+  </div>
 </main>
+<script>
+  const form = document.querySelector("form");
+  const waiting = document.querySelector(".waiting");
+  let submitting = false;
+  form.addEventListener("submit", (event) => {
+    if (submitting) {
+      event.preventDefault();
+      return;
+    }
+    submitting = true;
+    waiting.hidden = false;
+    waiting.querySelector("p").textContent =
+      event.submitter && event.submitter.value === "reg" ? "Creating account…" : "Signing in…";
+    form.hidden = true;
+  });
+  window.addEventListener("pageshow", () => {
+    submitting = false;
+    form.hidden = false;
+    waiting.hidden = true;
+  });
+</script>
 </body>
 </html>
