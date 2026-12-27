@@ -23,6 +23,8 @@ pub struct Config {
     #[serde(default)]
     pub trace_auth: bool,
     #[serde(default)]
+    pub cache: std::collections::BTreeMap<String, PathBuf>,
+    #[serde(default)]
     pub sni: std::collections::BTreeMap<String, Certificate>,
     pub certificate: PathBuf,
     pub private_key: PathBuf,

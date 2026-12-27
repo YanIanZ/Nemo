@@ -1,8 +1,9 @@
 # Roadmap
 
-- M0: Extend the compatibility inventory into sanitized contract fixtures.
-- M1–M2: Complete the Rust foundation and certificate reload.
-- M3–M4: Move WebView, auth and refresh contracts to Rust and implement CDN/cache.
-- M5–M6: Add traffic protection, DoH, private diagnostics and operations.
-- M7: Prove real-client TLS, login and playable two-player Kelp world entry.
-- M8–M9: Benchmark, fuzz, audit and verify recovery before stable release.
+See [progress](NEMO_PROGRESS.md), [technical debt](NEMO_TECHNICAL_DEBT.md) and
+[compatibility](NEMO_COMPATIBILITY_MATRIX.md).
+
+- Current QA covers TLS reload, bounded HTTP/1, local cache and Kelp ticket handoff.
+- Next validate official WebView and protocol behavior in an authorized QA environment.
+- Evaluate cache upstream policy, private diagnostics and operator controls separately.
+- Require multiplayer rendering, reconnect, load, fuzz and recovery evidence before stable release.

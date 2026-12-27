@@ -1,5 +1,6 @@
 mod admission;
 mod auth;
+mod cache;
 mod config;
 
 use comfort_security::tls::{AcmeChallengeStore, TlsCertManager};
@@ -92,6 +93,7 @@ async fn route(
     trace_budget: Arc<AtomicUsize>,
     gate: Arc<admission::Admission>,
     ip: std::net::IpAddr,
+    cache: &cache::Cache,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let login = request.method() == Method::POST
         && matches!(
@@ -111,6 +113,11 @@ async fn route(
             header::HeaderValue::from_static("close"),
         );
         return Ok(response);
+    }
+    if request.method() == Method::GET {
+        if let Some(key) = request.uri().path().strip_prefix("/cache/") {
+            return Ok(cache.get(key, request.headers()));
+        }
     }
     let saved = auth::saved_session(request.headers()).map(str::to_owned);
     let had_cookie = saved.is_some();
@@ -306,6 +313,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .nth(1)
         .ok_or("usage: nemo CONFIG.json")?;
     let cfg = config::Config::load(Path::new(&path))?;
+    let cache = Arc::new(cache::Cache::load(&cfg.cache)?);
     let cfg = Arc::new(cfg);
     let (mut acceptor, expiry) = load_tls(&cfg)?;
     let gate = Arc::new(admission::Admission::new());
@@ -387,6 +395,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let mut stopping = stop.subscribe();
                 accepted = accepted.saturating_add(1);
                 let acceptor = acceptor.clone();
+                let cache = cache.clone();
                 let discovery = discovery.clone();
                 let gateway = gateway.clone();
                 let trace_budget = trace_budget.clone();
@@ -404,7 +413,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                     let count = AtomicUsize::new(0);
                     let service = service_fn(|request| {
                         let last = count.fetch_add(1, Ordering::Relaxed) >= 15;
-                        let work = route(request, discovery.clone(), gateway.clone(), trace_budget.clone(), gate.clone(), peer.ip());
+                        let work = route(request, discovery.clone(), gateway.clone(), trace_budget.clone(), gate.clone(), peer.ip(), &cache);
                         async move {
                             let mut response = timeout(REQUEST_TIMEOUT, work).await.unwrap_or_else(|_| Ok(reply(StatusCode::REQUEST_TIMEOUT, Bytes::new())))?;
                             if last || response.status() == StatusCode::REQUEST_TIMEOUT {

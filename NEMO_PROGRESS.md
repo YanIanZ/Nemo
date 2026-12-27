@@ -33,3 +33,20 @@ with local edits, not a clean revision guarantee). Verified discovery, denial,
 registration, login, ticket replay rejection, rotating refresh, stale-cookie
 recovery and independent ENet world mode through map and OnSpawn. Synthetic
 catalog only. No stock client, playable rendering or multiplayer claim.
+
+## Local cache and review sequence
+
+Final local checks passed with cargo fmt --check, cargo test --locked (4),
+cargo build --locked, cargo clippy --locked --all-targets -- -D warnings,
+bash tests/https.sh (including alias GET, weak ETag 304 and unlisted 404)
+and python3 -B tests/kelp_qa.py ../Kelp/target.
+
+Review each branch against its predecessor in this order. No remote PRs yet.
+
+1. main → dev/comfort-admission
+2. dev/comfort-admission → dev/tls-lifecycle
+3. dev/tls-lifecycle → dev/kelp-contract
+4. dev/kelp-contract → dev/local-cache
+
+Development remains 0.1.0-dev. No release boundary declared. Next verify
+stock-client WebView behavior with a trusted QA identity and confirm protocol.

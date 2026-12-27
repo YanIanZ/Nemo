@@ -18,7 +18,9 @@ python3 - "$tmp" <<'PY'
 import json, sys
 from pathlib import Path
 path = Path(sys.argv[1])
+(path / "asset").write_bytes(b"synthetic")
 (path / "nemo.json").write_text(json.dumps(dict(
+    cache={"gtps-item-dat/123.dat": str(path / "asset")},
     listen="127.0.0.1:0", game="127.0.0.1:64645", login_host="localhost",
     certificate=str(path / "cert.pem"), private_key=str(path / "key.pem"), sni={"nemo.test": dict(
         certificate=str(path / "sni-cert.pem"), private_key=str(path / "sni-key.pem"))})))
@@ -45,6 +47,12 @@ test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' "$url")" = 405
 head -c 4097 /dev/zero >"$tmp/large"
 test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' --data-binary "@$tmp/large" "$url")" = 413
 base=${url%/growtopia/server_data.php}
+asset_url="$base/cache/gtps-v26-123/game/items.dat"
+"${curl_qa[@]}" -f -D "$tmp/headers" "$asset_url" | cmp "$tmp/asset" -
+etag=$(awk 'tolower($1)=="etag:" {print $2}' "$tmp/headers" | tr -d '\r')
+test -n "$etag"
+test "$("${curl_qa[@]}" -H "If-None-Match: W/$etag" -o /dev/null -w '%{http_code}' "$asset_url")" = 304
+test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' "$base/cache/key.pem")" = 404
 test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' "$base/player/growid/checktoken")" = 307
 "${curl_qa[@]}" -D "$tmp/redirect" -o /dev/null "$base/player/growid/checktoken"
 rg -qi '^location: /player/growid/validate/checktoken' "$tmp/redirect"

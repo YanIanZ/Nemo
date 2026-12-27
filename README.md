@@ -36,8 +36,7 @@ trusted by the client.
 The Wureta reference also serves a login dashboard, credential submission at
 `/player/growid/login/validate`, and a checktoken route. Nemo serves
 discovery and fresh-account authentication through the private Kelp control
-socket. The HTTPS response delivers the short-lived Kelp ticket. Saved-token
-refresh requires a fresh login. Official client interoperability remains open. The legacy response format includes an encoded reusable password
+socket. The HTTPS response delivers the short-lived Kelp ticket. Rust rotates the HTTPS cookie on saved login. The Python reference requires fresh login. Official client interoperability remains open. The legacy response format includes an encoded reusable password
 and is unsuitable for Kelp's UDP authentication.
 
 ## Rust foundation
@@ -87,3 +86,13 @@ after building Nemo and the local Kelp QA server, enet_host and enet_client.
 This launches both services on ephemeral loopback ports with a synthetic
 six-byte catalog, verifies discovery and runs the saved-world regression.
 It exercises packet delivery only. No stock client or player database is used.
+
+## Local cache
+
+The optional JSON field `"cache":{"gtps-item-dat/123.dat":"/qa/public/items.dat"}`
+publishes a startup snapshot at `/cache/gtps-item-dat/123.dat` and the legacy
+aliases `/cache/gtps-v26-123/items.dat` and `/cache/gtps-v26-123/game/items.dat`.
+List only intentionally distributable files in trusted directories. Keys use
+ASCII letters, digits, hyphen, underscore, dot and slash without hidden or
+empty components. Files are limited to 4 MiB each and 16 MiB combined.
+Changes require restart. GET supports If-None-Match. Misses return 404 locally.
