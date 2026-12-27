@@ -21,6 +21,8 @@ pub struct Config {
     pub login_host: String,
     pub control_socket: Option<PathBuf>,
     #[serde(default)]
+    pub trace_auth: bool,
+    #[serde(default)]
     pub sni: std::collections::BTreeMap<String, Certificate>,
     pub certificate: PathBuf,
     pub private_key: PathBuf,

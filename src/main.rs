@@ -15,7 +15,10 @@ use std::{
     convert::Infallible,
     io::{self, Read},
     path::Path,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
@@ -78,8 +81,10 @@ async fn route(
     request: Request<Incoming>,
     discovery: Bytes,
     gateway: Option<Arc<auth::Gateway>>,
+    trace_budget: Arc<AtomicUsize>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let saved = auth::saved_session(request.headers()).map(str::to_owned);
+    let had_cookie = saved.is_some();
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     let content_type_ok = request
@@ -139,6 +144,10 @@ async fn route(
             );
             response
         }
+        (&Method::GET, "/player/growid/validate/checktoken") => html(
+            StatusCode::OK,
+            r#"{"status":"error","message":"Sign in again."}"#,
+        ),
         (&Method::POST, "/player/growid/validate/checktoken") => match gateway {
             Some(gateway) if saved.is_some() => match gateway.resume(saved.as_deref()).await {
                 Ok(result) => authenticated(result),
@@ -157,6 +166,35 @@ async fn route(
         }
         _ => reply(StatusCode::NOT_FOUND, Bytes::new()),
     };
+    let endpoint = match path.as_str() {
+        "/player/login/dashboard" => Some("dashboard"),
+        "/player/growid/login/validate" => Some("login"),
+        "/player/growid/checktoken" => Some("checktoken"),
+        "/player/growid/validate/checktoken" => Some("refresh"),
+        _ => None,
+    };
+    if let Some(endpoint) = endpoint {
+        if trace_budget
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
+                remaining.checked_sub(1)
+            })
+            .is_ok()
+        {
+            let method = match method {
+                Method::GET => "GET",
+                Method::POST => "POST",
+                _ => "other",
+            };
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "event": "qa_auth", "endpoint": endpoint, "method": method,
+                    "has_session_cookie": had_cookie, "status": response.status().as_u16(),
+                    "issued_session_cookie": response.headers().contains_key(header::SET_COOKIE),
+                })
+            );
+        }
+    }
     Ok(response)
 }
 
@@ -230,6 +268,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         serde_json::json!({"event":"ready","listen":local.to_string()})
     );
     let gateway = cfg.control_socket.map(auth::Gateway::new).map(Arc::new);
+    let trace_budget = Arc::new(AtomicUsize::new(if cfg.trace_auth { 100 } else { 0 }));
     let mut tasks = JoinSet::new();
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
@@ -244,13 +283,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let acceptor = acceptor.clone();
                 let discovery = discovery.clone();
                 let gateway = gateway.clone();
+                let trace_budget = trace_budget.clone();
                 tasks.spawn(async move {
                     if let Ok(Ok(tls)) = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
                         let mut http = http1::Builder::new();
                         http.timer(TokioTimer::new()).header_read_timeout(REQUEST_TIMEOUT)
                             .max_buf_size(8192).keep_alive(false);
                         let connection = http.serve_connection(
-                            TokioIo::new(tls), service_fn(move |request| route(request, discovery.clone(), gateway.clone())),
+                            TokioIo::new(tls), service_fn(move |request| route(request, discovery.clone(), gateway.clone(), trace_budget.clone())),
                         );
                         let _ = timeout(REQUEST_TIMEOUT, connection).await;
                     }

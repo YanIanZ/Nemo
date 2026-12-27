@@ -49,6 +49,8 @@ test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' "$base/player/growid/chec
 "${curl_qa[@]}" -D "$tmp/redirect" -o /dev/null "$base/player/growid/checktoken"
 rg -qi '^location: /player/growid/validate/checktoken' "$tmp/redirect"
 test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' --data 'refreshToken=fixture' "$base/player/growid/checktoken")" = 307
+"${curl_qa[@]}" -fL "$base/player/growid/checktoken" >"$tmp/refresh-get"
+rg -Fq '"status":"error"' "$tmp/refresh-get"
 "${curl_qa[@]}" -f --data 'refreshToken=used-fixture&clientData=fixture' \
     "$base/player/growid/validate/checktoken" >"$tmp/refresh"
 python3 - "$tmp/refresh" <<'PYTEST'
