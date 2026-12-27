@@ -48,7 +48,15 @@ base=${url%/growtopia/server_data.php}
 test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' "$base/player/growid/checktoken")" = 307
 "${curl_qa[@]}" -D "$tmp/redirect" -o /dev/null "$base/player/growid/checktoken"
 rg -qi '^location: /player/growid/validate/checktoken' "$tmp/redirect"
-test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' -X POST "$base/player/growid/validate/checktoken")" = 401
+"${curl_qa[@]}" -f --data 'refreshToken=used-fixture&clientData=fixture' \
+    "$base/player/growid/validate/checktoken" >"$tmp/refresh"
+python3 - "$tmp/refresh" <<'PYTEST'
+import json, sys
+with open(sys.argv[1]) as response:
+    body = json.load(response)
+assert body["status"] == "error"
+assert "token" not in body
+PYTEST
 "${curl_qa[@]}" -f "$base/player/validate/close" | rg -Fq 'window.close();'
 kill -INT "$pid"
 wait "$pid"

@@ -117,7 +117,7 @@ async fn route(
             response
         }
         (&Method::POST, "/player/growid/validate/checktoken") => html(
-            StatusCode::UNAUTHORIZED,
+            StatusCode::OK,
             r#"{"status":"error","message":"Sign in again."}"#,
         ),
         (&Method::GET, "/player/validate/close") => {
