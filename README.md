@@ -14,3 +14,19 @@ python3 -B nemo.py --cert /path/to/discovery.crt --key /path/to/discovery.key \
 Use a certificate that matches the discovery hostname. To verify locally, send a
 POST with curl and pass the public certificate using `--cacert`. The response
 should advertise the UDP port of your running Kelp QA instance.
+
+## macOS client compatibility
+
+For the existing Wureta local QA setup, the five discovery aliases
+`growtopia1.com`, `growtopia2.com`, `www.growtopia1.com`,
+`www.growtopia2.com`, and `beta.growtopiagame.com` resolve to loopback.
+Check existing entries with `dscacheutil -q host -a name HOSTNAME` before
+changing hosts. Stock-client discovery uses HTTPS port 443 and a certificate
+trusted by the client.
+
+The Wureta reference also serves a login dashboard, credential submission at
+`/player/growid/login/validate`, and a checktoken route. Nemo currently serves
+discovery only. For Kelp compatibility, credentials must be verified through
+the private Kelp control socket, and the response must deliver a short-lived
+Kelp ticket. The legacy response format includes an encoded reusable password
+and is unsuitable for Kelp's UDP authentication.
