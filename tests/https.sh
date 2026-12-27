@@ -26,6 +26,10 @@ path = Path(sys.argv[1])
         certificate=str(path / "sni-cert.pem"), private_key=str(path / "sni-key.pem"))})))
 PY
 bin=${1:-target/debug/nemo}
+"$bin" --check-config "$tmp/nemo.json" | rg -q '"event":"config_valid"'
+chmod 644 "$tmp/key.pem"
+if "$bin" --check-config "$tmp/nemo.json" >/dev/null 2>&1; then exit 1; fi
+chmod 600 "$tmp/key.pem"
 "$bin" "$tmp/nemo.json" >"$tmp/log" &
 pid=$!
 for ((i=0; i<100; i++)); do

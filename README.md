@@ -135,3 +135,26 @@ one metrics event on stdout. handler_counts are disjoint completion counts
 for ≤1, ≤10, ≤100, ≤1000 and >1000 ms, excluding response transmission.
 No credentials or arbitrary route labels are included. Shutdown emits a final
 sample. The HTTPS script runs a local smoke load and tests graceful drain.
+
+### Configuration preflight and discovery
+
+Run `nemo --check-config CONFIG.json` to validate local inputs without binding
+a port, connecting to Kelp or contacting an origin. It does not test client
+trust or service reachability. For a loopback TCP forwarder, set
+`"login_port":443` to advertise the external port and enforce its matching Host.
+Without this setting the actual listener port is advertised.
+
+Optional discovery fields, with defaults omitted from the wire:
+
+```json
+"discovery": {
+  "require_client_ua": true,
+  "maintenance": "QA maintenance",
+  "beta_servers": {"beta": "127.0.0.1:64646"}
+}
+```
+
+The optional filter requires a single User-Agent containing UbiServices or
+Growtopia. This is a compatibility filter only. Up to four named IPv4
+loopback targets reuse the same login authority. The maintenance message is
+a single record of at most 256 bytes.

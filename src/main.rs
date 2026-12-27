@@ -2,6 +2,7 @@ mod admission;
 mod auth;
 mod cache;
 mod config;
+mod discovery;
 mod origin;
 
 use comfort_security::tls::{AcmeChallengeStore, TlsCertManager};
@@ -89,7 +90,7 @@ fn clear_saved_session(mut response: Response<Full<Bytes>>) -> Response<Full<Byt
 
 async fn route(
     request: Request<Incoming>,
-    discovery: Bytes,
+    discovery: discovery::Discovery,
     gateway: Option<Arc<auth::Gateway>>,
     trace_budget: Arc<AtomicUsize>,
     gate: Arc<admission::Admission>,
@@ -135,6 +136,9 @@ async fn route(
         return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
     }
     let form_cookie = auth::form_cookie(request.headers()).map(str::to_owned);
+    let discovery_reply = (request.method() == Method::POST
+        && request.uri().path() == "/growtopia/server_data.php")
+        .then(|| discovery.response(request.headers()));
     let saved = auth::saved_session(request.headers()).map(str::to_owned);
     let had_cookie = saved.is_some();
     let method = request.method().clone();
@@ -160,8 +164,10 @@ async fn route(
     } else {
         Bytes::new()
     };
+    if let Some(response) = discovery_reply {
+        return Ok(response);
+    }
     let response = match (&method, path.as_str()) {
-        (&Method::POST, "/growtopia/server_data.php") => reply(StatusCode::OK, discovery),
         (_, "/growtopia/server_data.php") => {
             let mut response = reply(StatusCode::METHOD_NOT_ALLOWED, Bytes::new());
             response
@@ -328,13 +334,24 @@ fn signal(kind: tokio::signal::unix::SignalKind) -> io::Result<tokio::signal::un
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let path = std::env::args_os()
-        .nth(1)
-        .ok_or("usage: nemo CONFIG.json")?;
-    let cfg = config::Config::load(Path::new(&path))?;
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let (path, check) = match args.as_slice() {
+        [path] => (path, false),
+        [flag, path] if flag == "--check-config" => (path, true),
+        _ => return Err("usage: nemo [--check-config] CONFIG.json".into()),
+    };
+    let cfg = config::Config::load(Path::new(path))?;
     let cache = Arc::new(cache::Cache::load(&cfg.cache, cfg.cache_origin.as_ref())?);
     let cfg = Arc::new(cfg);
     let (mut acceptor, expiry) = load_tls(&cfg)?;
+    if check {
+        cfg.discovery.build(cfg.game, &cfg.login_host)?;
+        println!(
+            "{}",
+            serde_json::json!({"event":"config_valid","sni":cfg.sni.len(),"tls_remaining_secs":expiry})
+        );
+        return Ok(());
+    }
     let gate = Arc::new(admission::Admission::new());
     gate.metrics.set_tls_expiry_remaining_secs(expiry);
     let mut reload = JoinSet::new();
@@ -347,17 +364,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (stop, _) = tokio::sync::watch::channel(false);
     let listener = TcpListener::bind(cfg.listen).await?;
     let local = listener.local_addr()?;
-    let authority = if local.port() == 443 {
-        cfg.login_host.clone()
-    } else {
-        format!("{}:{}", cfg.login_host, local.port())
-    };
-    let discovery = Bytes::from(format!(
-        "server|{}\nport|{}\ntype|1\nloginurl|{}\nmeta|-\nRTENDMARKERBS1001",
-        cfg.game.ip(),
-        cfg.game.port(),
-        authority
-    ));
+    let authority = cfg.authority(local.port());
+    let discovery = cfg.discovery.build(cfg.game, &authority)?;
     println!(
         "{}",
         serde_json::json!({"event":"ready","listen":local.to_string()})
@@ -454,7 +462,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 }
 
 struct Edge {
-    discovery: Bytes,
+    discovery: discovery::Discovery,
     gateway: Option<Arc<auth::Gateway>>,
     trace_budget: Arc<AtomicUsize>,
     gate: Arc<admission::Admission>,

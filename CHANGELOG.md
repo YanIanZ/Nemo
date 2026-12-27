@@ -32,3 +32,5 @@ Bound Rust forms to browser cookies and validated login authority and Origin. Ad
 Added opt-in loopback HTTPS cache misses with separate Comfort client TLS, allowlisted keys and bounded positive and negative slots.
 
 Added /healthz, operator-triggered Sentinel reports, handler latency buckets and in-flight drain regression.
+
+Added configuration preflight, advertised login port override, opt-in client filtering and bounded beta discovery records.

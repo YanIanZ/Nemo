@@ -60,3 +60,5 @@ stock-client WebView behavior with a trusted QA identity and confirm protocol.
 6. dev/browser-boundary → dev/cache-origin. Local HTTPS origin QA passed positive and negative hits, query and header isolation, redirect rejection, timeout and subsequent recovery.
 
 7. dev/cache-origin → dev/operations. Local smoke test passed 80 health responses with 8 workers, login rate recovery, SIGUSR1 counts and SIGTERM during a partially sent discovery body. No throughput guarantee.
+
+8. dev/operations → dev/discovery-profiles. Seven Rust tests passed, including optional UA filtering, record injection rejection and advertised port selection. Preflight validates files before bind.

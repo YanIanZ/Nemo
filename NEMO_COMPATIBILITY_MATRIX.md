@@ -5,7 +5,7 @@ and rust/src/http/{aio,app,stages}.rs. Scope is behavior only.
 
 | Capability | Nemo evidence and remaining gate |
 |---|---|
-| POST discovery | tests/https.sh verifies exact records, port and terminator. UA filtering and second address pending. |
+| POST discovery | tests/https.sh verifies exact records, port and terminator. Optional UA filter, maintenance and beta endpoint records unit tested. |
 | Dashboard and close | WKWebView auto-resume passed. Client context and official WebView pending. |
 | Validate and register | HTML JSON and private socket. Kelp issues opaque tickets. No password-bearing legacy tokens or account import. |
 | Checktoken | 307 preserves POST. Cookie rotation replaces legacy credential replay. Native cookie retention unknown. |

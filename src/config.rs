@@ -18,7 +18,10 @@ pub struct Certificate {
 pub struct Config {
     pub listen: SocketAddr,
     pub game: SocketAddr,
+    #[serde(default)]
+    pub discovery: crate::discovery::Profile,
     pub login_host: String,
+    pub login_port: Option<std::num::NonZeroU16>,
     pub control_socket: Option<PathBuf>,
     pub cache_origin: Option<Origin>,
     #[serde(default)]
@@ -32,6 +35,15 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn authority(&self, bound_port: u16) -> String {
+        let port = self.login_port.map_or(bound_port, |p| p.get());
+        if port == 443 {
+            self.login_host.clone()
+        } else {
+            format!("{}:{port}", self.login_host)
+        }
+    }
+
     pub fn load(path: &Path) -> io::Result<Self> {
         let mut bytes = Vec::new();
         File::open(path)?.take(16385).read_to_end(&mut bytes)?;
@@ -77,4 +89,12 @@ pub struct Origin {
     pub address: SocketAddr,
     pub ca: PathBuf,
     pub keys: Vec<String>,
+}
+
+#[test]
+fn forwarded_login_authority() {
+    let mut config: Config = serde_json::from_str(r#"{"listen":"127.0.0.1:8446","game":"127.0.0.1:1","certificate":"file","private_key":"key","login_host":"localhost","login_port":443}"#).unwrap();
+    assert_eq!(config.authority(8446), "localhost");
+    config.login_port = None;
+    assert_eq!(config.authority(8446), "localhost:8446");
 }
