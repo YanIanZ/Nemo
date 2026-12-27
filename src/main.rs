@@ -131,7 +131,7 @@ async fn route(
             ),
             None => html(StatusCode::SERVICE_UNAVAILABLE, "Login unavailable."),
         },
-        (&Method::GET, "/player/growid/checktoken") => {
+        (&Method::GET | &Method::POST, "/player/growid/checktoken") => {
             let mut response = reply(StatusCode::TEMPORARY_REDIRECT, Bytes::new());
             response.headers_mut().insert(
                 header::LOCATION,

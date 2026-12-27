@@ -67,6 +67,16 @@ def main():
     redeem(ticket, deny=True)
     denied("log", "invalid-password", token, 401)
     if args.saved_world:
+        alias = Request(endpoint + "/player/growid/checktoken", b"refreshToken=fixture&clientData=fixture", method="POST")
+        try:
+            http.open(alias, timeout=8)
+        except HTTPError as error:
+            # urllib deliberately refuses to follow 307 for POST. Assert that
+            # the client is asked to preserve its method and request body.
+            assert error.code == 307
+            assert error.headers["Location"] == "/player/growid/validate/checktoken"
+        else:
+            raise RuntimeError("missing POST checktoken redirect")
         redeem(submit("log", password, token))
         before, = cookies
         assert before.secure and before.has_nonstandard_attr("HttpOnly")
