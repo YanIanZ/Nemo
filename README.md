@@ -175,3 +175,9 @@ python3 -B tests/kelp_qa.py ../Kelp/target --protocol 230 --observers
 The first client joins KELP. The second joins START, the alias for KELP.
 The test checks local and remote spawn, movement with server-assigned IDs,
 and removal. The prior single-client mode remains available without the flag.
+
+Add `--trace-auth` to the disposable QA command to record up to 100
+authentication events. Each includes endpoint class, method, status, elapsed
+milliseconds and cookie presence flags. Form contents and cookie values are
+excluded. The HTTPS suite includes a stalled socket, worker contention,
+recovery and delayed two-operation registration.

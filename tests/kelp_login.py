@@ -45,7 +45,7 @@ def main():
     def submit(action, secret, form_token):
         fields = dict(type=action, growId=username, password=secret, _token=form_token)
         body = urlencode(fields)
-        with http.open(endpoint + "/player/growid/login/validate", body.encode(), timeout=8) as response:
+        with http.open(endpoint + "/player/growid/login/validate", body.encode(), timeout=30) as response:
             if response.headers.get_content_type() != "text/html":
                 raise RuntimeError("unexpected login media type")
             return json.load(response)["token"].encode()
@@ -104,7 +104,7 @@ def main():
             assert b"Use saved login" in page and b"resume.requestSubmit" in page
             assert b"Remember me" not in page
         with http.open(endpoint + "/player/growid/validate/checktoken",
-                       b"refreshToken=used-game-ticket&clientData=fixture", timeout=8) as response:
+                       b"refreshToken=used-game-ticket&clientData=fixture", timeout=18) as response:
             new_ticket = json.load(response)["token"].encode()
         after, = [c for c in cookies if c.name == "__Host-nemo_session"]
         assert after.value != before.value
@@ -124,7 +124,7 @@ def main():
             assert b'name="password"' in page and b"Use saved login" not in page
             assert "Max-Age=0" in ",".join(response.headers.get_all("Set-Cookie"))
         with http.open(endpoint + "/player/growid/login/validate",
-                       urlencode(dict(type="resume", _token=token)).encode(), timeout=8) as response:
+                       urlencode(dict(type="resume", _token=token)).encode(), timeout=18) as response:
             redeem(json.load(response)["token"].encode())
     else:
         redeem(submit("log", password, token))

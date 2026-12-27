@@ -20,6 +20,6 @@
 * Sentinel shutdown counters cover the edge. Added handler buckets and SIGUSR1. Still need
   representative load measurements, fuzzing and restart drills.
 * Kelp listener.rs serializes control transactions and allows ten seconds.
-  Nemo bounds handler work at five seconds. A registration may persist if the
+  Nemo allows 11 seconds per control operation. A registration may persist if the
   follow-up login times out. No automatic retries. Agree on typed busy outcomes
   and a cancellation contract before increasing concurrency.

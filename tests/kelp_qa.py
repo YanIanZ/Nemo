@@ -57,7 +57,7 @@ def run(tmp, args):
         port = str(game["port"])
         config = tmp / "qa.json"
         config.write_text(json.dumps(dict(
-            listen="127.0.0.1:0", game="127.0.0.1:" + port, login_host="localhost",
+            listen="127.0.0.1:0", game="127.0.0.1:" + port, login_host="localhost", trace_auth=args.trace_auth,
             certificate=str(cert), private_key=str(key),
             control_socket=str(accounts / "control.sock"))))
         with service([args.nemo, config], env) as edge:
@@ -75,6 +75,7 @@ def run(tmp, args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", type=Path)
+    parser.add_argument("--trace-auth", action="store_true")
     parser.add_argument("--observers", action="store_true")
     parser.add_argument("--webkit", action="store_true")
     parser.add_argument("--protocol", choices=["228", "230"], default="228")

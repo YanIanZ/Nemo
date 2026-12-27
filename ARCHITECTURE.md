@@ -18,5 +18,7 @@ and expensive auth POST separately. Sentinel records bounded counters.
 A single blocking worker stages a full Comfort TLS manager on SIGHUP.
 The accept loop installs a successful generation for future connections.
 HTTP/1.1 reuses a connection for up to 16 requests or 15 seconds before drain.
-Headers and handler work each have five-second deadlines. Drain allows up to
-five seconds for an active response. SIGTERM also initiates shutdown on Unix.
+Headers, body reads and ordinary handlers have five-second deadlines.
+Credential and refresh handlers allow 11 seconds per Kelp operation. A
+registration can require two operations, so the outer budget and graceful
+drain ceiling are 28 seconds. SIGTERM also initiates shutdown on Unix.

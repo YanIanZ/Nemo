@@ -114,3 +114,4 @@ wait "$pid"
 pid=
 rg -q '"event":"shutdown"' "$tmp/log"
 python3 -B "$(dirname "$0")/operations.py" "$bin" "$tmp"
+python3 -B "$(dirname "$0")/auth_deadline.py" "$bin" "$tmp"

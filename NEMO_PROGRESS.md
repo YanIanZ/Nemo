@@ -86,3 +86,14 @@ No release or upstream changes. Review outstanding gates in BLOCKERS.md.
     on protocols 228 and 230. Tests observed remote spawn in both directions,
     one authoritative movement and departure. Stock rendering of a second
     avatar remains unverified. Existing Kelp working edits were excluded.
+
+11. dev/kelp-regression → dev/auth-tracing. A fresh local integration run
+    reproduced HTTP 408 on the old shared five-second budget. The exact cause
+    of the earlier historical failure is unknown. Separated upload and Kelp
+    operation timeouts and captured fixed-label timing on all auth outcomes.
+    Verified 403 origin, 503 busy, 408 slow upload, 504 stalled backend,
+    subsequent recovery and successful 5.4-second registration with no retry.
+    Final checks passed Rust (8), Python cache (1), Clippy, fmt, HTTPS,
+    operations, origin and paired WebKit/ENet runs for 230 and 228. Checks
+    launched isolated services. The pre-existing supervised port 443 process
+    was not restarted for these changes.

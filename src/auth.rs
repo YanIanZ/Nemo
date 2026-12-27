@@ -9,6 +9,9 @@ use tokio::{
     net::UnixStream,
 };
 
+// Kelp permits 10 seconds per operation and pauses 100 ms between requests.
+pub const CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(11);
+
 pub struct LoginResult {
     pub ticket: String,
     pub refresh: Option<String>,
@@ -168,16 +171,9 @@ impl Gateway {
             .try_acquire()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         if action == Some("reg") {
-            self.control(1, name, password)
-                .await
-                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-                .ok_or(StatusCode::UNAUTHORIZED)?;
+            self.operation(1, name, password).await?;
         }
-
-        self.control(3, name, password)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-            .ok_or(StatusCode::UNAUTHORIZED)
+        self.operation(3, name, password).await
     }
 
     pub async fn resume(&self, token: Option<&str>) -> Result<LoginResult, StatusCode> {
@@ -188,8 +184,18 @@ impl Gateway {
             .worker
             .try_acquire()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        self.control(4, &[], token.as_bytes())
+        self.operation(4, &[], token.as_bytes()).await
+    }
+
+    async fn operation(
+        &self,
+        op: u8,
+        name: &[u8],
+        secret: &[u8],
+    ) -> Result<LoginResult, StatusCode> {
+        tokio::time::timeout(CONTROL_TIMEOUT, self.control(op, name, secret))
             .await
+            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
             .ok_or(StatusCode::UNAUTHORIZED)
     }

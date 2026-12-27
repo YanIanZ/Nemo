@@ -38,3 +38,6 @@ Added configuration preflight, advertised login port override, opt-in client fil
 Verified macOS 5.63 world rendering on protocol 230. Added a read-only client cache preflight and corrected cookie issuance tracing.
 
 Added optional paired ENet regression for the KELP and START join paths.
+
+Separated the five-second HTTP body deadline from Kelp control deadlines.
+Added bounded status and latency tracing for early exits and timeouts.

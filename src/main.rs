@@ -108,20 +108,28 @@ fn clear_saved_session(mut response: Response<Full<Bytes>>) -> Response<Full<Byt
     response
 }
 
+fn auth_budget() -> Duration {
+    // Body read, registration, login and a small response margin.
+    REQUEST_TIMEOUT + 2 * auth::CONTROL_TIMEOUT + Duration::from_secs(1)
+}
+
+fn is_auth_post(request: &Request<Incoming>) -> bool {
+    request.method() == Method::POST
+        && matches!(
+            request.uri().path(),
+            "/player/growid/login/validate" | "/player/growid/validate/checktoken"
+        )
+}
+
 async fn route(
     request: Request<Incoming>,
     discovery: discovery::Discovery,
     gateway: Option<Arc<auth::Gateway>>,
-    trace_budget: Arc<AtomicUsize>,
     gate: Arc<admission::Admission>,
     ip: std::net::IpAddr,
     cache: &cache::Cache,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
-    let login = request.method() == Method::POST
-        && matches!(
-            request.uri().path(),
-            "/player/growid/login/validate" | "/player/growid/validate/checktoken"
-        );
+    let login = is_auth_post(&request);
     if let Err(error) = gate.request(ip, login) {
         gate.metrics.record_error(error.kind());
         gate.metrics.inc_http_rejected();
@@ -160,7 +168,6 @@ async fn route(
         && request.uri().path() == "/growtopia/server_data.php")
         .then(|| discovery.response(request.headers()));
     let saved = auth::saved_session(request.headers()).map(str::to_owned);
-    let had_cookie = saved.is_some();
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     let content_type_ok = request
@@ -174,7 +181,15 @@ async fn route(
                 .eq_ignore_ascii_case("application/x-www-form-urlencoded")
         });
     let body = if method == Method::POST {
-        match Limited::new(request.into_body(), 4096).collect().await {
+        let Ok(collected) = timeout(
+            REQUEST_TIMEOUT,
+            Limited::new(request.into_body(), 4096).collect(),
+        )
+        .await
+        else {
+            return Ok(reply(StatusCode::REQUEST_TIMEOUT, Bytes::new()));
+        };
+        match collected {
             Ok(body) => body.to_bytes(),
             Err(error) if error.is::<http_body_util::LengthLimitError>() => {
                 return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, Bytes::new()));
@@ -242,8 +257,8 @@ async fn route(
                     StatusCode::OK,
                     r#"{"status":"error","message":"Sign in again."}"#,
                 )),
-                Err(_) => html(
-                    StatusCode::SERVICE_UNAVAILABLE,
+                Err(status) => html(
+                    status,
                     r#"{"status":"error","message":"Login service unavailable."}"#,
                 ),
             },
@@ -257,36 +272,50 @@ async fn route(
         }
         _ => reply(StatusCode::NOT_FOUND, Bytes::new()),
     };
-    let endpoint = match path.as_str() {
-        "/player/login/dashboard" => Some("dashboard"),
-        "/player/growid/login/validate" => Some("login"),
-        "/player/growid/checktoken" => Some("checktoken"),
-        "/player/growid/validate/checktoken" => Some("refresh"),
-        _ => None,
-    };
-    if let Some(endpoint) = endpoint {
-        if trace_budget
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
-        {
-            let method = match method {
-                Method::GET => "GET",
-                Method::POST => "POST",
-                _ => "other",
-            };
-            eprintln!(
-                "{}",
-                serde_json::json!({
-                    "event": "qa_auth", "endpoint": endpoint, "method": method,
-                    "has_session_cookie": had_cookie, "status": response.status().as_u16(),
-                    "issued_session_cookie": issued_session(response.headers()),
-                })
-            );
-        }
-    }
     Ok(response)
+}
+
+struct AuthTrace {
+    endpoint: &'static str,
+    method: &'static str,
+    has_cookie: bool,
+}
+
+impl AuthTrace {
+    fn reserve(request: &Request<Incoming>, budget: &AtomicUsize) -> Option<Self> {
+        let endpoint = match request.uri().path() {
+            "/player/login/dashboard" => "dashboard",
+            "/player/growid/login/validate" => "login",
+            "/player/growid/checktoken" => "checktoken",
+            "/player/growid/validate/checktoken" => "refresh",
+            _ => return None,
+        };
+        budget
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+            .ok()?;
+        let method = match *request.method() {
+            Method::GET => "GET",
+            Method::POST => "POST",
+            _ => "other",
+        };
+        Some(Self {
+            endpoint,
+            method,
+            has_cookie: auth::saved_session(request.headers()).is_some(),
+        })
+    }
+
+    fn finish(self, response: &Response<Full<Bytes>>, elapsed: Duration) {
+        eprintln!(
+            "{}",
+            serde_json::json!({
+                "event":"qa_auth", "endpoint":self.endpoint, "method":self.method,
+                "status":response.status().as_u16(), "elapsed_ms":elapsed.as_millis(),
+                "has_session_cookie":self.has_cookie,
+                "issued_session_cookie":issued_session(response.headers()),
+            })
+        );
+    }
 }
 
 fn read_pem(path: &Path, private: bool) -> io::Result<Vec<u8>> {
@@ -513,20 +542,29 @@ impl Edge {
             let started = std::time::Instant::now();
             let observer = &gate;
             let last = count.fetch_add(1, Ordering::Relaxed) >= 15;
+            let budget = if is_auth_post(&request) {
+                auth_budget()
+            } else {
+                REQUEST_TIMEOUT
+            };
+            let trace = AuthTrace::reserve(&request, &trace_budget);
             let work = route(
                 request,
                 discovery.clone(),
                 gateway.clone(),
-                trace_budget.clone(),
                 gate.clone(),
                 ip,
                 &cache,
             );
             async move {
-                let mut response = timeout(REQUEST_TIMEOUT, work)
+                let mut response = timeout(budget, work)
                     .await
                     .unwrap_or_else(|_| Ok(reply(StatusCode::REQUEST_TIMEOUT, Bytes::new())))?;
-                observer.observe(started.elapsed());
+                let elapsed = started.elapsed();
+                observer.observe(elapsed);
+                if let Some(trace) = trace {
+                    trace.finish(&response, elapsed);
+                }
                 if last || response.status() == StatusCode::REQUEST_TIMEOUT {
                     response.headers_mut().insert(
                         header::CONNECTION,
@@ -550,7 +588,7 @@ impl Edge {
             }
         } else {
             connection.as_mut().graceful_shutdown();
-            let _ = timeout(REQUEST_TIMEOUT, connection).await;
+            let _ = timeout(auth_budget(), connection).await;
         }
     }
 }
