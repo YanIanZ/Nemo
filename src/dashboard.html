@@ -13,19 +13,22 @@
     display: grid;
     place-items: center;
     font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
-    color: #252924;
+    color: #f0f9ff;
   }
   main {
     width: min(100%, 390px);
     padding: clamp(20px, 5vw, 32px);
-    border: 1px solid #eaeaea;
+    border: 1px solid #72a9bb;
     border-radius: 12px;
-    background: #f8f7f2;
+    background: #174c63;
+    box-shadow: inset 0 0 0 3px #12374a;
   }
   h1 {
     margin: 0 0 18px;
-    font: 500 clamp(32px, 6vw, 44px)/1 Georgia, serif;
-    letter-spacing: -.045em;
+    font: 800 clamp(32px, 6vw, 44px)/1.1 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+    letter-spacing: -.025em;
+    color: #ffe2a2;
+    text-shadow: 0 2px #103446;
   }
   form, .field { display: grid; gap: 6px; }
   form { gap: 12px; }
@@ -33,18 +36,20 @@
   input, button { min-height: 44px; font: inherit; border-radius: 6px; }
   input {
     width: 100%;
-    border: 1px solid #a8aca3;
+    border: 1px solid #82adbf;
     padding: 8px 12px;
     color: inherit;
-    background: #fff;
+    background: #102f40;
+    caret-color: #ffe2a2;
+    color-scheme: dark;
   }
-  :focus-visible { outline: 2px solid #256449; outline-offset: 2px; }
+  :focus-visible { outline: 2px solid #ffda81; outline-offset: 2px; }
   .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
-  button { flex: 1 1 auto; padding: 8px 12px; border: 1px solid #343b33; cursor: pointer; font-weight: 650; }
-  button[value="log"] { background: #252c26; color: #fff; }
-  button[value="reg"] { background: transparent; color: #252c26; }
-  button:hover { border-color: #256449; }
-  small { font-size: .8rem; color: #4d554c; }
+  button { flex: 1 1 auto; padding: 8px 12px; border: 1px solid #7aaec4; cursor: pointer; font-weight: 650; }
+  button[value="log"] { background: #ffd16d; color: #29200c; border-color: #ffe39e; }
+  button[value="reg"] { background: #245e77; color: #f0f9ff; }
+  button:hover { border-color: #ffda81; }
+  small { font-size: .8rem; color: #c4dce7; }
   @media (max-height: 420px) {
     body { place-items: start center; }
     main { padding: 16px; }
