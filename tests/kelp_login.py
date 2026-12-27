@@ -93,8 +93,17 @@ def main():
         stale = Request(endpoint + "/player/growid/validate/checktoken",
                         b"refreshToken=fixture&clientData=fixture",
                         {"Cookie": f"{before.name}={before.value}"})
-        with http.open(stale, timeout=8) as response:
+        without_jar = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
+        with without_jar.open(stale, timeout=8) as response:
             assert json.load(response)["status"] == "error"
+            assert "Max-Age=0" in response.headers["Set-Cookie"]
+        expired_resume = Request(endpoint + "/player/growid/login/validate",
+                                 urlencode(dict(type="resume", _token=token)).encode(),
+                                 {"Cookie": f"{before.name}={before.value}"})
+        with without_jar.open(expired_resume, timeout=8) as response:
+            page = response.read()
+            assert b'name="password"' in page and b"Use saved login" not in page
+            assert "Max-Age=0" in response.headers["Set-Cookie"]
         with http.open(endpoint + "/player/growid/login/validate",
                        urlencode(dict(type="resume", _token=token)).encode(), timeout=8) as response:
             redeem(json.load(response)["token"].encode())

@@ -77,6 +77,13 @@ fn authenticated(result: auth::LoginResult) -> Response<Full<Bytes>> {
     response
 }
 
+fn clear_saved_session(mut response: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
+    response
+        .headers_mut()
+        .insert(header::SET_COOKIE, session_cookie(None));
+    response
+}
+
 async fn route(
     request: Request<Incoming>,
     discovery: Bytes,
@@ -125,6 +132,12 @@ async fn route(
             Some(gateway) if content_type_ok => {
                 match gateway.login(&body, saved.as_deref()).await {
                     Ok(result) => authenticated(result),
+                    Err(StatusCode::UNAUTHORIZED)
+                        if form_urlencoded::parse(&body)
+                            .any(|(key, value)| key == "type" && value == "resume") =>
+                    {
+                        clear_saved_session(html(StatusCode::OK, gateway.dashboard(false)))
+                    }
                     Err(status) => {
                         html(status, r#"{"status":"error","message":"Login rejected."}"#)
                     }
@@ -151,9 +164,13 @@ async fn route(
         (&Method::POST, "/player/growid/validate/checktoken") => match gateway {
             Some(gateway) if saved.is_some() => match gateway.resume(saved.as_deref()).await {
                 Ok(result) => authenticated(result),
-                Err(_) => html(
+                Err(StatusCode::UNAUTHORIZED) => clear_saved_session(html(
                     StatusCode::OK,
                     r#"{"status":"error","message":"Sign in again."}"#,
+                )),
+                Err(_) => html(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    r#"{"status":"error","message":"Login service unavailable."}"#,
                 ),
             },
             _ => html(
