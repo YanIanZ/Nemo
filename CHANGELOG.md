@@ -5,3 +5,6 @@ connection limits and timeouts, shutdown draining, and an HTTPS regression scrip
 
 Added Rust login and registration over the private Kelp control socket. Added an
 HTTPS-to-ENet regression for credential denial and single-use ticket replay.
+
+Restyled the Kelp WebView login form for narrow and short windows, with readable
+labels, visible keyboard focus, and distinct login and registration actions.

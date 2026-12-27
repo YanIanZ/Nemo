@@ -27,17 +27,7 @@ impl Gateway {
     }
 
     pub fn dashboard(&self) -> String {
-        format!(
-            r#"<!doctype html><meta charset="utf-8"><title>Kelp QA</title>
-<form method="post" action="/player/growid/login/validate">
-<input type="hidden" name="_token" value="{}">
-<label>Kelp account <input name="growId" required minlength="3" maxlength="20"></label>
-<label>Password <input name="password" type="password" required minlength="12" maxlength="128"></label>
-<button name="type" value="log">Log in</button>
-<button name="type" value="reg">Create account</button>
-</form>"#,
-            self.form_token
-        )
+        include_str!("dashboard.html").replace("{{FORM_TOKEN}}", &self.form_token)
     }
 
     pub async fn login(&self, body: &[u8]) -> Result<String, StatusCode> {

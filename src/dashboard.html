@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kelp account</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    padding: 18px 12px;
+    display: grid;
+    place-items: center;
+    font: 16px/1.45 -apple-system, BlinkMacSystemFont, "Helvetica Neue", Arial, sans-serif;
+    color: #252924;
+  }
+  main {
+    width: min(100%, 390px);
+    padding: clamp(20px, 5vw, 32px);
+    border: 1px solid #eaeaea;
+    border-radius: 12px;
+    background: #f8f7f2;
+  }
+  h1 {
+    margin: 0 0 18px;
+    font: 500 clamp(32px, 6vw, 44px)/1 Georgia, serif;
+    letter-spacing: -.045em;
+  }
+  form, .field { display: grid; gap: 6px; }
+  form { gap: 12px; }
+  label { font-weight: 650; }
+  input, button { min-height: 44px; font: inherit; border-radius: 6px; }
+  input {
+    width: 100%;
+    border: 1px solid #a8aca3;
+    padding: 8px 12px;
+    color: inherit;
+    background: #fff;
+  }
+  :focus-visible { outline: 2px solid #256449; outline-offset: 2px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+  button { flex: 1 1 auto; padding: 8px 12px; border: 1px solid #343b33; cursor: pointer; font-weight: 650; }
+  button[value="log"] { background: #252c26; color: #fff; }
+  button[value="reg"] { background: transparent; color: #252c26; }
+  button:hover { border-color: #256449; }
+  small { font-size: .8rem; color: #4d554c; }
+  @media (max-height: 420px) {
+    body { place-items: start center; }
+    main { padding: 16px; }
+    h1 { margin-bottom: 12px; font-size: 30px; }
+    form { gap: 8px; }
+  }
+</style>
+</head>
+<body>
+<main aria-labelledby="heading">
+  <h1 id="heading">Kelp account</h1>
+  <form method="post" action="/player/growid/login/validate">
+    <input type="hidden" name="_token" value="{{FORM_TOKEN}}">
+    <div class="field">
+      <label for="account">Username</label>
+      <input id="account" name="growId" required minlength="3" maxlength="20"
+             autocomplete="username" autocapitalize="none" spellcheck="false"
+             pattern="[A-Za-z0-9]{3,20}" aria-describedby="account-hint">
+      <small id="account-hint">3–20 letters or numbers</small>
+    </div>
+    <div class="field">
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" required
+             minlength="12" maxlength="128" autocomplete="current-password"
+             aria-describedby="password-hint">
+      <small id="password-hint">At least 12 characters for a new account</small>
+    </div>
+    <div class="actions">
+      <button type="submit" name="type" value="log">Log in</button>
+      <button type="submit" name="type" value="reg">Create account</button>
+    </div>
+  </form>
+</main>
+</body>
+</html>
