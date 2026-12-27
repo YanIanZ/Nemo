@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+tmp=$(mktemp -d)
+pid=
+cleanup() {
+    if [[ -n $pid ]]; then kill -INT "$pid" 2>/dev/null || true; wait "$pid" || true; fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
+umask 077
+openssl req -x509 -nodes -days 1 -newkey rsa:2048 -subj /CN=localhost \
+    -addext 'subjectAltName=DNS:localhost' -keyout "$tmp/key.pem" \
+    -out "$tmp/cert.pem" 2>"$tmp/openssl.log"
+openssl req -x509 -nodes -days 1 -newkey rsa:2048 -subj /CN=nemo.test \
+    -addext 'subjectAltName=DNS:nemo.test' -keyout "$tmp/sni-key.pem" \
+    -out "$tmp/sni-cert.pem" 2>"$tmp/sni-openssl.log"
+python3 - "$tmp" <<'PY'
+import json, sys
+from pathlib import Path
+path = Path(sys.argv[1])
+(path / "nemo.json").write_text(json.dumps(dict(
+    listen="127.0.0.1:0", game="127.0.0.1:64645", login_host="localhost",
+    certificate=str(path / "cert.pem"), private_key=str(path / "key.pem"), sni={"nemo.test": dict(
+        certificate=str(path / "sni-cert.pem"), private_key=str(path / "sni-key.pem"))})))
+PY
+bin=${1:-target/debug/nemo}
+"$bin" "$tmp/nemo.json" >"$tmp/log" &
+pid=$!
+for ((i=0; i<100; i++)); do
+    if [[ -s "$tmp/log" ]]; then break; fi
+    kill -0 "$pid"
+    sleep .05
+done
+port=$(python3 -c 'import json,sys; print(json.loads(sys.stdin.readline())["listen"].rsplit(":", 1)[1])' <"$tmp/log")
+url="https://localhost:$port/growtopia/server_data.php"
+curl_qa=(curl --noproxy '*' --resolve "localhost:$port:127.0.0.1" --cacert "$tmp/cert.pem" --max-time 8 -sS)
+printf 'server|127.0.0.1\nport|64645\ntype|1\nloginurl|localhost:%s\nmeta|-\nRTENDMARKERBS1001' "$port" >"$tmp/expected"
+"${curl_qa[@]}" -f -X POST "$url" >"$tmp/actual"
+cmp "$tmp/expected" "$tmp/actual"
+curl --noproxy '*' --resolve "nemo.test:$port:127.0.0.1" \
+    --cacert "$tmp/sni-cert.pem" --max-time 8 -fsS -X POST \
+    "https://nemo.test:$port/growtopia/server_data.php" >"$tmp/sni"
+cmp "$tmp/expected" "$tmp/sni"
+test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' "$url")" = 405
+head -c 4097 /dev/zero >"$tmp/large"
+test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' --data-binary "@$tmp/large" "$url")" = 413
+kill -INT "$pid"
+wait "$pid"
+pid=
+rg -q '"event":"shutdown"' "$tmp/log"

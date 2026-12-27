@@ -30,3 +30,23 @@ discovery and fresh-account authentication through the private Kelp control
 socket. The HTTPS response delivers the short-lived Kelp ticket. Saved-token
 refresh requires a fresh login. Official client interoperability remains open. The legacy response format includes an encoded reusable password
 and is unsuitable for Kelp's UDP authentication.
+
+## Rust foundation
+
+The Rust executable uses Comfort's TLS manager and serves the discovery route.
+Build with `cargo build --locked`, then launch `nemo CONFIG.json` with a QA
+configuration such as:
+
+```json
+{
+  "listen": "127.0.0.1:8443",
+  "game": "127.0.0.1:64645",
+  "login_host": "localhost",
+  "certificate": "/path/to/discovery.crt",
+  "private_key": "/path/to/discovery.key"
+}
+```
+
+Run `bash tests/https.sh /path/to/debug/nemo` for the TLS discovery regression.
+The Python QA bridge still provides the previously tested local login route.
+See [release blockers](BLOCKERS.md) for the official client acceptance gate.
