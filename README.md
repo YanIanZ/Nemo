@@ -129,3 +129,9 @@ client cookies or authorization forwarding. Two simultaneous fetches maximum,
 one per key. Busy returns 503, timeout 504 after two seconds and invalid
 responses 502. Each slot holds at most 4 MiB of content for 60 seconds or a
 404 for five seconds. Run `python3 -B tests/origin_qa.py`.
+
+GET /healthz reports only Nemo readiness. On Unix, `kill -USR1 PID` emits
+one metrics event on stdout. handler_counts are disjoint completion counts
+for ≤1, ≤10, ≤100, ≤1000 and >1000 ms, excluding response transmission.
+No credentials or arbitrary route labels are included. Shutdown emits a final
+sample. The HTTPS script runs a local smoke load and tests graceful drain.

@@ -109,3 +109,4 @@ kill -TERM "$pid"
 wait "$pid"
 pid=
 rg -q '"event":"shutdown"' "$tmp/log"
+python3 -B "$(dirname "$0")/operations.py" "$bin" "$tmp"

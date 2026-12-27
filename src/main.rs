@@ -116,6 +116,13 @@ async fn route(
         return Ok(response);
     }
     if request.method() == Method::GET {
+        if request.uri().path() == "/healthz" {
+            return Ok(if gate.metrics.is_ready() {
+                reply(StatusCode::OK, Bytes::from_static(b"ready"))
+            } else {
+                reply(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+            });
+        }
         if let Some(key) = request.uri().path().strip_prefix("/cache/") {
             return Ok(cache.get(key, request.headers()).await);
         }
@@ -335,6 +342,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut hup = signal(tokio::signal::unix::SignalKind::hangup())?;
     #[cfg(unix)]
     let mut term = signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(unix)]
+    let mut stats = signal(tokio::signal::unix::SignalKind::user_defined1())?;
     let (stop, _) = tokio::sync::watch::channel(false);
     let listener = TcpListener::bind(cfg.listen).await?;
     let local = listener.local_addr()?;
@@ -375,6 +384,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     loop {
         tokio::select! {
             signal = &mut shutdown => { signal?; break; }
+            _ = async {
+                #[cfg(unix)]
+                stats.recv().await;
+                #[cfg(not(unix))]
+                std::future::pending::<()>().await;
+            } => gate.report(),
             _ = async {
                 #[cfg(unix)]
                 hup.recv().await;
@@ -419,34 +434,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             _ => { gate.metrics.record_error(comfort_core::ErrorKind::Tls); return; }
                         }
                     };
-                    let mut http = http1::Builder::new();
-                    http.timer(TokioTimer::new()).header_read_timeout(REQUEST_TIMEOUT)
-                        .max_buf_size(8192).keep_alive(true);
-                    let count = AtomicUsize::new(0);
-                    let service = service_fn(|request| {
-                        let last = count.fetch_add(1, Ordering::Relaxed) >= 15;
-                        let work = route(request, discovery.clone(), gateway.clone(), trace_budget.clone(), gate.clone(), peer.ip(), &cache);
-                        async move {
-                            let mut response = timeout(REQUEST_TIMEOUT, work).await.unwrap_or_else(|_| Ok(reply(StatusCode::REQUEST_TIMEOUT, Bytes::new())))?;
-                            if last || response.status() == StatusCode::REQUEST_TIMEOUT {
-                                response.headers_mut().insert(header::CONNECTION, header::HeaderValue::from_static("close"));
-                            }
-                            Ok::<_, Infallible>(response)
-                        }
-                    });
-                    let connection = http.serve_connection(TokioIo::new(tls), service);
-                    tokio::pin!(connection);
-                    let result = tokio::select! {
-                        result = &mut connection => Some(result),
-                        _ = stopping.changed() => None,
-                        _ = tokio::time::sleep(Duration::from_secs(15)) => None,
-                    };
-                    if let Some(result) = result {
-                        if result.is_err() { gate.metrics.record_error(comfort_core::ErrorKind::Transport); }
-                    } else {
-                        connection.as_mut().graceful_shutdown();
-                        let _ = timeout(REQUEST_TIMEOUT, connection).await;
-                    }
+                    let edge = Edge { discovery, gateway, trace_budget, gate, cache };
+                    edge.serve(tls, peer.ip(), stopping).await;
                 });
             }
         }
@@ -462,4 +451,78 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         serde_json::json!({"event":"shutdown","accepted":accepted})
     );
     Ok(())
+}
+
+struct Edge {
+    discovery: Bytes,
+    gateway: Option<Arc<auth::Gateway>>,
+    trace_budget: Arc<AtomicUsize>,
+    gate: Arc<admission::Admission>,
+    cache: Arc<cache::Cache>,
+}
+
+impl Edge {
+    async fn serve(
+        self,
+        tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+        ip: std::net::IpAddr,
+        mut stopping: tokio::sync::watch::Receiver<bool>,
+    ) {
+        let Self {
+            discovery,
+            gateway,
+            trace_budget,
+            gate,
+            cache,
+        } = self;
+        let mut http = http1::Builder::new();
+        http.timer(TokioTimer::new())
+            .header_read_timeout(REQUEST_TIMEOUT)
+            .max_buf_size(8192)
+            .keep_alive(true);
+        let count = AtomicUsize::new(0);
+        let service = service_fn(|request| {
+            let started = std::time::Instant::now();
+            let observer = &gate;
+            let last = count.fetch_add(1, Ordering::Relaxed) >= 15;
+            let work = route(
+                request,
+                discovery.clone(),
+                gateway.clone(),
+                trace_budget.clone(),
+                gate.clone(),
+                ip,
+                &cache,
+            );
+            async move {
+                let mut response = timeout(REQUEST_TIMEOUT, work)
+                    .await
+                    .unwrap_or_else(|_| Ok(reply(StatusCode::REQUEST_TIMEOUT, Bytes::new())))?;
+                observer.observe(started.elapsed());
+                if last || response.status() == StatusCode::REQUEST_TIMEOUT {
+                    response.headers_mut().insert(
+                        header::CONNECTION,
+                        header::HeaderValue::from_static("close"),
+                    );
+                }
+                Ok::<_, Infallible>(response)
+            }
+        });
+        let connection = http.serve_connection(TokioIo::new(tls), service);
+        tokio::pin!(connection);
+        let result = tokio::select! {
+            result = &mut connection => Some(result),
+            _ = stopping.changed() => None,
+            _ = tokio::time::sleep(Duration::from_secs(15)) => None,
+        };
+        if let Some(result) = result {
+            if result.is_err() {
+                gate.metrics
+                    .record_error(comfort_core::ErrorKind::Transport);
+            }
+        } else {
+            connection.as_mut().graceful_shutdown();
+            let _ = timeout(REQUEST_TIMEOUT, connection).await;
+        }
+    }
 }

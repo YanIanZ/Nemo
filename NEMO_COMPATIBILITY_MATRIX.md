@@ -17,5 +17,5 @@ and rust/src/http/{aio,app,stages}.rs. Scope is behavior only.
 | Landing | Index, status, downloads, platform hosts aliases and raw hosts pending. |
 | DNS | Narrow and full DoH disabled. Resolver policy required before forwarding. |
 | Operations | JSON config and signals. No legacy env/config.txt precedence, proxy chain, firewall or capture download. |
-| Observability | Sentinel aggregate report, bounded auth trace. No request payload capture. |
+| Observability | SIGUSR1 and shutdown Sentinel reports, handler latency buckets, healthz, bounded auth trace. No request payload capture. |
 | Game | Disposable ENet QA passed through map and OnSpawn. QA 228 and 230 passed. Official protocol, rendering, reconnect and two players remain gates. |

@@ -1,9 +1,14 @@
 use comfort_core::{ComfortResult, ShieldConfig};
 use comfort_security::{metrics::SentinelMetrics, shield::ShieldEngine};
-use std::{net::IpAddr, time::Instant};
+use std::{
+    net::IpAddr,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Instant,
+};
 
 pub struct Admission {
     start: Instant,
+    latency: [AtomicU64; 5],
     connections: ShieldEngine,
     requests: ShieldEngine,
     login: ShieldEngine,
@@ -19,6 +24,7 @@ impl Admission {
         };
         Self {
             start: Instant::now(),
+            latency: Default::default(),
             connections: ShieldEngine::new(Default::default(), 0),
             requests: ShieldEngine::new(Default::default(), 0),
             login: ShieldEngine::new(login, 0),
@@ -55,11 +61,19 @@ impl Admission {
         Ok(())
     }
 
+    pub fn observe(&self, elapsed: std::time::Duration) {
+        let bucket = [1, 10, 100, 1000]
+            .partition_point(|ms| elapsed > std::time::Duration::from_millis(*ms));
+        self.latency[bucket].fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn report(&self) {
         println!(
             "{}",
             serde_json::json!({
                 "event":"metrics",
+                "handler_ms_bounds":[1,10,100,1000],
+                "handler_counts":self.latency.each_ref().map(|n| n.load(Ordering::Relaxed)),
                 "prometheus":self.metrics.render_prometheus_with_shield(&self.connections),
                 "request_ip_drops":self.requests.snapshot().dropped_ip_rate,
                 "login_ip_drops":self.login.snapshot().dropped_ip_rate,
