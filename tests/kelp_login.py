@@ -34,10 +34,8 @@ def main():
     username = "Qa" + secrets.token_hex(6)
     password = secrets.token_urlsafe(24)
 
-    def submit(action, secret, form_token, remember=False):
+    def submit(action, secret, form_token):
         fields = dict(type=action, growId=username, password=secret, _token=form_token)
-        if remember:
-            fields["remember"] = "1"
         body = urlencode(fields)
         with http.open(endpoint + "/player/growid/login/validate", body.encode(), timeout=8) as response:
             if response.headers.get_content_type() != "text/html":
@@ -69,11 +67,13 @@ def main():
     redeem(ticket, deny=True)
     denied("log", "invalid-password", token, 401)
     if args.saved_world:
-        redeem(submit("log", password, token, remember=True))
+        redeem(submit("log", password, token))
         before, = cookies
         assert before.secure and before.has_nonstandard_attr("HttpOnly")
         with http.open(endpoint + "/player/login/dashboard", timeout=8) as response:
-            assert b"Use saved login" in response.read()
+            page = response.read()
+            assert b"Use saved login" in page and b"resume.requestSubmit" in page
+            assert b"Remember me" not in page
         with http.open(endpoint + "/player/growid/validate/checktoken",
                        b"refreshToken=used-game-ticket&clientData=fixture", timeout=8) as response:
             new_ticket = json.load(response)["token"].encode()

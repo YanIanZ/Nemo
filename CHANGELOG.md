@@ -13,3 +13,6 @@ Updated the WebView palette to blue and gold while retaining the responsive logi
 
 Added opt-in remembered login with rotating, HTTPS-only browser sessions and
 independent single-use Kelp admission tickets.
+
+Made browser-session saving automatic and removed the remember-me checkbox.
+An expired saved session returns to the sign-in form.

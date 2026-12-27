@@ -56,21 +56,20 @@ fn html(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
     response
 }
 
+fn session_cookie(value: Option<&str>) -> header::HeaderValue {
+    let (token, max_age) = value.map_or(("", 0), |token| (token, 900));
+    header::HeaderValue::from_str(&format!(
+        "{}={token}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Strict",
+        auth::SESSION_COOKIE
+    ))
+    .expect("validated cookie token")
+}
+
 fn authenticated(result: auth::LoginResult) -> Response<Full<Bytes>> {
-    let cookie = match result.refresh.as_deref() {
-        Some(token) => format!(
-            "{}={token}; Path=/; Max-Age=900; Secure; HttpOnly; SameSite=Strict",
-            auth::SESSION_COOKIE
-        ),
-        None => format!(
-            "{}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict",
-            auth::SESSION_COOKIE
-        ),
-    };
     let mut response = html(StatusCode::OK, result.body());
     response.headers_mut().insert(
         header::SET_COOKIE,
-        header::HeaderValue::from_str(&cookie).expect("validated cookie token"),
+        session_cookie(result.refresh.as_deref()),
     );
     response
 }

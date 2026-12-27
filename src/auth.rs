@@ -79,10 +79,8 @@ impl Gateway {
     pub async fn login(&self, body: &[u8], saved: Option<&str>) -> Result<LoginResult, StatusCode> {
         let mut form = std::collections::BTreeMap::new();
         for (key, value) in form_urlencoded::parse(body) {
-            if !matches!(
-                key.as_ref(),
-                "_token" | "growId" | "password" | "type" | "remember"
-            ) || form.insert(key, value).is_some()
+            if !matches!(key.as_ref(), "_token" | "growId" | "password" | "type")
+                || form.insert(key, value).is_some()
             {
                 return Err(StatusCode::BAD_REQUEST);
             }
@@ -119,12 +117,7 @@ impl Gateway {
             Some("log") => {}
             _ => return Err(StatusCode::BAD_REQUEST),
         }
-        let op = if form.get("remember").is_some_and(|value| value == "1") {
-            3
-        } else {
-            2
-        };
-        self.control(op, name, password)
+        self.control(3, name, password)
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
             .ok_or(StatusCode::UNAUTHORIZED)

@@ -52,8 +52,6 @@
   input:focus { border-color: #ffda81; }
   :focus-visible { outline: 2px solid #ffda81; outline-offset: 2px; }
   .resume { margin-bottom: 14px; }
-  .remember { display: flex; align-items: center; gap: 8px; font-size: .85rem; }
-  .remember input { appearance: auto; -webkit-appearance: auto; min-height: auto; width: auto; }
   .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
   button { flex: 1 1 auto; padding: 8px 12px; border: 1px solid #7aaec4; cursor: pointer; font-weight: 650; }
   button[value="log"] { background: #ffd16d; color: #29200c; border-color: #ffe39e; }
@@ -117,7 +115,6 @@
              aria-describedby="password-hint">
       <small id="password-hint">At least 12 characters for a new account</small>
     </div>
-    <label class="remember"><input type="checkbox" name="remember" value="1"> Remember me on this Mac</label>
     <div class="actions">
       <button type="submit" name="type" value="log">Log in</button>
       <button type="submit" name="type" value="reg">Create account</button>
@@ -148,10 +145,16 @@
       event.submitter && event.submitter.value === "reg" ? "Creating account…" : "Signing in…";
     for (const item of forms) item.hidden = true;
   });
-  window.addEventListener("pageshow", () => {
+  const resume = document.querySelector(".resume");
+  window.addEventListener("pageshow", (event) => {
     submitting = false;
     for (const form of forms) form.hidden = false;
     waiting.hidden = true;
+    if (resume && !event.persisted) {
+      const button = resume.querySelector("button");
+      if (resume.requestSubmit) resume.requestSubmit(button);
+      else button.click();
+    }
   });
 </script>
 </body>
