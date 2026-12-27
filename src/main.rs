@@ -1,3 +1,4 @@
+mod admission;
 mod auth;
 mod config;
 
@@ -89,7 +90,28 @@ async fn route(
     discovery: Bytes,
     gateway: Option<Arc<auth::Gateway>>,
     trace_budget: Arc<AtomicUsize>,
+    gate: Arc<admission::Admission>,
+    ip: std::net::IpAddr,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
+    let login = request.method() == Method::POST
+        && matches!(
+            request.uri().path(),
+            "/player/growid/login/validate" | "/player/growid/validate/checktoken"
+        );
+    if let Err(error) = gate.request(ip, login) {
+        gate.metrics.record_error(error.kind());
+        gate.metrics.inc_http_rejected();
+        let mut response = reply(
+            StatusCode::from_u16(error.kind().http_status())
+                .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+            Bytes::new(),
+        );
+        response.headers_mut().insert(
+            header::CONNECTION,
+            header::HeaderValue::from_static("close"),
+        );
+        return Ok(response);
+    }
     let saved = auth::saved_session(request.headers()).map(str::to_owned);
     let had_cookie = saved.is_some();
     let method = request.method().clone();
@@ -286,6 +308,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let gateway = cfg.control_socket.map(auth::Gateway::new).map(Arc::new);
     let trace_budget = Arc::new(AtomicUsize::new(if cfg.trace_auth { 100 } else { 0 }));
+    let gate = Arc::new(admission::Admission::new());
+    gate.metrics.set_ready(true);
     let mut tasks = JoinSet::new();
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
@@ -295,7 +319,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             signal = &mut shutdown => { signal?; break; }
             Some(_) = tasks.join_next() => {}
             incoming = listener.accept(), if tasks.len() < CONNECTIONS => {
-                let (tcp, _) = incoming?;
+                let (tcp, peer) = incoming?;
+                if !gate.connect(peer.ip(), tasks.len()) { continue; }
+                let gate = gate.clone();
                 accepted = accepted.saturating_add(1);
                 let acceptor = acceptor.clone();
                 let discovery = discovery.clone();
@@ -307,7 +333,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         http.timer(TokioTimer::new()).header_read_timeout(REQUEST_TIMEOUT)
                             .max_buf_size(8192).keep_alive(false);
                         let connection = http.serve_connection(
-                            TokioIo::new(tls), service_fn(move |request| route(request, discovery.clone(), gateway.clone(), trace_budget.clone())),
+                            TokioIo::new(tls), service_fn(move |request| route(request, discovery.clone(), gateway.clone(), trace_budget.clone(), gate.clone(), peer.ip())),
                         );
                         let _ = timeout(REQUEST_TIMEOUT, connection).await;
                     }
@@ -315,8 +341,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     }
+    gate.metrics.set_ready(false);
     drop(listener);
     while tasks.join_next().await.is_some() {}
+    gate.report();
     println!(
         "{}",
         serde_json::json!({"event":"shutdown","accepted":accepted})

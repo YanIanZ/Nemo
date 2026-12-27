@@ -1,0 +1,20 @@
+# Nemo 0.1.0-dev
+
+## Audit and implementation order
+
+Baseline 931c3db. Comfort main 1792ba9 matches Cargo.lock. Legacy main
+5b338ca supersedes the older migration notes. No player store is an input.
+
+1. Bound ingress. src/main.rs limits tasks but accepts every peer before TLS.
+   Use Shield connection admission and independent request and login buckets.
+   Test burst rejection, recovery and separation. Export Sentinel totals locally.
+2. Stage the complete TLS resolver before changing active identities. Verify
+   default and SNI handshakes after rotation and rollback. Bound HTTP/1 reuse
+   by time and count. Exercise termination with active work.
+3. Tighten src/auth.rs reply framing and isolate control socket work. Run
+   tests/kelp_login.py against disposable Kelp, including replay denial.
+4. Validate safe cache reads and conditional requests before considering upstream
+   access. Keep the official WebView and rendered-world gates separate.
+
+The Python reference uses op 2 and fresh login. Rust already uses ops 3/4,
+a rotating cookie and dashboard auto-resume. Preserve Rust behavior.

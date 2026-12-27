@@ -16,3 +16,7 @@ independent single-use Kelp admission tickets.
 
 Made browser-session saving automatic and removed the remember-me checkbox.
 An expired saved session returns to the sign-in form.
+
+## Development changes
+
+Added Comfort Shield admission before TLS and request bodies, independent login limits and local Sentinel shutdown reporting.

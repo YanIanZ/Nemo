@@ -504,6 +504,7 @@ dependencies = [
 name = "nemo"
 version = "0.1.0-dev"
 dependencies = [
+ "comfort-core",
  "comfort-security",
  "form_urlencoded",
  "http-body-util",

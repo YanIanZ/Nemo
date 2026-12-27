@@ -8,4 +8,3 @@
    5.63 as protocol 230, while Kelp QA currently admits protocol 228.
 4. Kelp needs client-compatible map and spawn packets, observer synchronization,
    two-client disconnect and reconnect evidence, and actual world rendering.
-5. Nemo has no configured Git remote. Review the local milestone branch.
