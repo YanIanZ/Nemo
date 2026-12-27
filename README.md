@@ -43,10 +43,14 @@ configuration such as:
   "game": "127.0.0.1:64645",
   "login_host": "localhost",
   "certificate": "/path/to/discovery.crt",
-  "private_key": "/path/to/discovery.key"
+  "private_key": "/path/to/discovery.key",
+  "control_socket": "/path/to/kelp/accounts/control.sock"
 }
 ```
 
 Run `bash tests/https.sh /path/to/debug/nemo` for the TLS discovery regression.
-The Python QA bridge still provides the previously tested local login route.
+The Rust login route uses the optional Kelp control socket. Run
+`python3 -B tests/kelp_login.py https://localhost:8446 CERT ENET_CLIENT UDP_PORT`
+against a local Kelp QA server and Rust Nemo instance to test registration, login,
+credential rejection and single-use ticket redemption. Use a disposable account store.
 See [release blockers](BLOCKERS.md) for the official client acceptance gate.

@@ -1,3 +1,4 @@
+mod auth;
 mod config;
 
 use comfort_security::tls::{AcmeChallengeStore, TlsCertManager};
@@ -38,24 +39,93 @@ fn reply(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
     response
 }
 
+fn html(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
+    let mut response = reply(status, body.into());
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    response.headers_mut().insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+    response.headers_mut().insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
 async fn route(
     request: Request<Incoming>,
     discovery: Bytes,
+    gateway: Option<Arc<auth::Gateway>>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
-    let status = match (request.method(), request.uri().path()) {
-        (&Method::POST, "/growtopia/server_data.php") => {
-            match Limited::new(request.into_body(), 4096).collect().await {
-                Ok(_) => return Ok(reply(StatusCode::OK, discovery)),
-                Err(error) if error.is::<http_body_util::LengthLimitError>() => {
-                    StatusCode::PAYLOAD_TOO_LARGE
-                }
-                Err(_) => StatusCode::BAD_REQUEST,
+    let method = request.method().clone();
+    let path = request.uri().path().to_owned();
+    let content_type_ok = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|value| {
+            value
+                .trim()
+                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+        });
+    let body = if method == Method::POST {
+        match Limited::new(request.into_body(), 4096).collect().await {
+            Ok(body) => body.to_bytes(),
+            Err(error) if error.is::<http_body_util::LengthLimitError>() => {
+                return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, Bytes::new()));
             }
+            Err(_) => return Ok(reply(StatusCode::BAD_REQUEST, Bytes::new())),
         }
-        (_, "/growtopia/server_data.php") => StatusCode::METHOD_NOT_ALLOWED,
-        _ => StatusCode::NOT_FOUND,
+    } else {
+        Bytes::new()
     };
-    Ok(reply(status, Bytes::new()))
+    let response = match (&method, path.as_str()) {
+        (&Method::POST, "/growtopia/server_data.php") => reply(StatusCode::OK, discovery),
+        (_, "/growtopia/server_data.php") => {
+            let mut response = reply(StatusCode::METHOD_NOT_ALLOWED, Bytes::new());
+            response
+                .headers_mut()
+                .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
+            response
+        }
+        (&Method::GET | &Method::POST, "/player/login/dashboard") => match gateway {
+            Some(gateway) => html(StatusCode::OK, gateway.dashboard()),
+            None => html(StatusCode::SERVICE_UNAVAILABLE, "Login unavailable."),
+        },
+        (&Method::POST, "/player/growid/login/validate") => match gateway {
+            Some(gateway) if content_type_ok => match gateway.login(&body).await {
+                Ok(result) => html(StatusCode::OK, result),
+                Err(status) => html(status, r#"{"status":"error","message":"Login rejected."}"#),
+            },
+            Some(_) => html(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Unsupported form encoding.",
+            ),
+            None => html(StatusCode::SERVICE_UNAVAILABLE, "Login unavailable."),
+        },
+        (&Method::GET, "/player/growid/checktoken") => {
+            let mut response = reply(StatusCode::TEMPORARY_REDIRECT, Bytes::new());
+            response.headers_mut().insert(
+                header::LOCATION,
+                header::HeaderValue::from_static("/player/growid/validate/checktoken"),
+            );
+            response
+        }
+        (&Method::POST, "/player/growid/validate/checktoken") => html(
+            StatusCode::UNAUTHORIZED,
+            r#"{"status":"error","message":"Sign in again."}"#,
+        ),
+        (&Method::GET, "/player/validate/close") => {
+            html(StatusCode::OK, "<script>window.close();</script>")
+        }
+        _ => reply(StatusCode::NOT_FOUND, Bytes::new()),
+    };
+    Ok(response)
 }
 
 fn read_pem(path: &Path, private: bool) -> io::Result<Vec<u8>> {
@@ -127,6 +197,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{}",
         serde_json::json!({"event":"ready","listen":local.to_string()})
     );
+    let gateway = cfg.control_socket.map(auth::Gateway::new).map(Arc::new);
     let mut tasks = JoinSet::new();
     let shutdown = tokio::signal::ctrl_c();
     tokio::pin!(shutdown);
@@ -140,13 +211,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 accepted = accepted.saturating_add(1);
                 let acceptor = acceptor.clone();
                 let discovery = discovery.clone();
+                let gateway = gateway.clone();
                 tasks.spawn(async move {
                     if let Ok(Ok(tls)) = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
                         let mut http = http1::Builder::new();
                         http.timer(TokioTimer::new()).header_read_timeout(REQUEST_TIMEOUT)
                             .max_buf_size(8192).keep_alive(false);
                         let connection = http.serve_connection(
-                            TokioIo::new(tls), service_fn(move |request| route(request, discovery.clone())),
+                            TokioIo::new(tls), service_fn(move |request| route(request, discovery.clone(), gateway.clone())),
                         );
                         let _ = timeout(REQUEST_TIMEOUT, connection).await;
                     }

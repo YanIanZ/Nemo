@@ -19,6 +19,7 @@ pub struct Config {
     pub listen: SocketAddr,
     pub game: SocketAddr,
     pub login_host: String,
+    pub control_socket: Option<PathBuf>,
     #[serde(default)]
     pub sni: std::collections::BTreeMap<String, Certificate>,
     pub certificate: PathBuf,
