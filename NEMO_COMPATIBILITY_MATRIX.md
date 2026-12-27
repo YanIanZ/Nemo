@@ -6,7 +6,7 @@ and rust/src/http/{aio,app,stages}.rs. Scope is behavior only.
 | Capability | Nemo evidence and remaining gate |
 |---|---|
 | POST discovery | tests/https.sh verifies exact records, port and terminator. UA filtering and second address pending. |
-| Dashboard and close | dashboard.html auto-resumes. Client context and official WebView pending. |
+| Dashboard and close | WKWebView auto-resume passed. Client context and official WebView pending. |
 | Validate and register | HTML JSON and private socket. Kelp issues opaque tickets. No password-bearing legacy tokens or account import. |
 | Checktoken | 307 preserves POST. Cookie rotation replaces legacy credential replay. Native cookie retention unknown. |
 | Multi-domain TLS | Comfort default and SNI, all-or-nothing PEM rotation, bounded HTTP/1.1 reuse. No plaintext listener or automated issuance. |
@@ -18,4 +18,4 @@ and rust/src/http/{aio,app,stages}.rs. Scope is behavior only.
 | DNS | Narrow and full DoH disabled. Resolver policy required before forwarding. |
 | Operations | JSON config and signals. No legacy env/config.txt precedence, proxy chain, firewall or capture download. |
 | Observability | Sentinel aggregate report, bounded auth trace. No request payload capture. |
-| Game | Disposable ENet QA passed through map and OnSpawn. Native protocol 228 vs 230, rendering, reconnect and two players remain gates. |
+| Game | Disposable ENet QA passed through map and OnSpawn. QA 228 and 230 passed. Official protocol, rendering, reconnect and two players remain gates. |

@@ -50,3 +50,9 @@ Review each branch against its predecessor in this order. No remote PRs yet.
 
 Development remains 0.1.0-dev. No release boundary declared. Next verify
 stock-client WebView behavior with a trusted QA identity and confirm protocol.
+
+5. dev/local-cache → dev/browser-boundary. Both 228 and 230 passed the macOS
+   WKWebView registration and automatic saved login test through independent
+   ENet map and spawn. Cross-browser token, wrong Origin and wrong Host denied.
+   Kelp tools/listener_qa.py separately passed concurrent movement and restart.
+   Installed application metadata reads 5.63. No official client was exercised.

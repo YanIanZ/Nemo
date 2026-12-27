@@ -26,3 +26,5 @@ Added transactional PEM rotation, bounded HTTP/1.1 reuse and SIGTERM draining.
 Bound Kelp control work to one transaction, reject invalid acknowledgements and token reuse, and add disposable saved-world QA.
 
 Added opt-in bounded local cache with version aliases and SHA-256 ETags.
+
+Bound Rust forms to browser cookies and validated login authority and Origin. Added macOS WebKit-to-ENet QA.

@@ -5,6 +5,6 @@
 2. Verify what the official WebView forwards to ENet. Rust Nemo has passed
    the separate HTTPS-to-Kelp ticket regression. The legacy token includes reusable credential material.
 3. Confirm the target client build and protocol. The Wureta reference labels
-   5.63 as protocol 230, while Kelp QA currently admits protocol 228.
+   5.63 as protocol 230, and Kelp QA passed synthetic 228 and 230.
 4. Kelp needs client-compatible map and spawn packets, observer synchronization,
    two-client disconnect and reconnect evidence, and actual world rendering.

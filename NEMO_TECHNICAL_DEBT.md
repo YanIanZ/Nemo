@@ -1,7 +1,7 @@
 # Engineering debt
 
-* P0. Loopback only. A process-wide dashboard token does not bind a browser.
-  Verify origin and client cookie behavior before choosing per-session CSRF.
+* P0. Loopback only. Form cookies bind the browser.
+  Verify official client support for required host-only cookies.
   Trust only the socket peer. No proxy headers, external listener or remote admin.
 * P0. ShieldEngine::check_connection_admission consumes rate tokens and global
   utilization. It has no release handle for max_connections_per_ip. Propose

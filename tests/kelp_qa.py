@@ -34,6 +34,7 @@ def service(argv, env):
 
 def run(tmp, args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("KELP_")}
+    env["KELP_QA_PROTOCOL"] = args.protocol
     catalog = tmp / "items.dat"
     catalog.write_bytes(bytes(6))
     env["KELP_QA_ITEMS"] = str(catalog)
@@ -43,6 +44,11 @@ def run(tmp, args):
                     "-addext", "subjectAltName=DNS:localhost", "-keyout", key,
                     "-out", cert], check=True, stderr=subprocess.PIPE)
     key.chmod(0o600)
+    if args.webkit:
+        subprocess.run(["swiftc", "-swift-version", "6", Path(__file__).with_name("webview.swift"),
+                        "-o", tmp / "probe"], check=True)
+        subprocess.run(["openssl", "x509", "-in", cert, "-outform", "DER",
+                        "-out", tmp / "leaf.der"], check=True)
     accounts = tmp / "accounts"
     server = args.target / "debug/kelp-server"
     transport = args.target / "transport"
@@ -56,6 +62,10 @@ def run(tmp, args):
             control_socket=str(accounts / "control.sock"))))
         with service([args.nemo, config], env) as edge:
             url = "https://localhost:" + edge["listen"].split(":")[-1]
+            if args.webkit:
+                subprocess.run([tmp / "probe", url, tmp / "leaf.der",
+                                (transport / "enet_client").resolve(), port],
+                               check=True, env=env, timeout=60)
             subprocess.run([sys.executable, "-B", Path(__file__).with_name("kelp_login.py"),
                             url, cert, transport / "enet_client", port, "--saved-world"],
                            check=True, env=env, timeout=120)
@@ -64,6 +74,8 @@ def run(tmp, args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", type=Path)
+    parser.add_argument("--webkit", action="store_true")
+    parser.add_argument("--protocol", choices=["228", "230"], default="228")
     parser.add_argument("--nemo", type=Path, default=Path("target/debug/nemo"))
     with tempfile.TemporaryDirectory(dir="/tmp") as directory:
         run(Path(directory).resolve(), parser.parse_args())

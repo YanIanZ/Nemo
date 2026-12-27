@@ -65,6 +65,17 @@ def main():
             argv.append("world")
         subprocess.run(argv, input=ticket, check=True, timeout=22 if args.saved_world else 7)
 
+    # Browser isolation. A valid token alone cannot exercise a different jar.
+    isolated = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
+    form = urlencode(dict(type="log", growId=username, password=password, _token=token)).encode()
+    for browser, headers in [(isolated, {}), (http, {"Origin": "https://other.test"}),
+                             (http, {"Host": "other.test"})]:
+        try:
+            browser.open(Request(endpoint + "/player/growid/login/validate", form, headers), timeout=8)
+        except HTTPError as error:
+            assert error.code == 403
+        else:
+            raise RuntimeError("cross-browser submission accepted")
     denied("reg", password, "invalid", 403)
     ticket = submit("reg", password, token)
     if password.encode() in ticket:
@@ -84,7 +95,7 @@ def main():
         else:
             raise RuntimeError("missing POST checktoken redirect")
         redeem(submit("log", password, token))
-        before, = cookies
+        before, = [c for c in cookies if c.name == "__Host-nemo_session"]
         assert before.secure and before.has_nonstandard_attr("HttpOnly")
         with http.open(endpoint + "/player/login/dashboard", timeout=8) as response:
             page = response.read()
@@ -93,23 +104,23 @@ def main():
         with http.open(endpoint + "/player/growid/validate/checktoken",
                        b"refreshToken=used-game-ticket&clientData=fixture", timeout=8) as response:
             new_ticket = json.load(response)["token"].encode()
-        after, = cookies
+        after, = [c for c in cookies if c.name == "__Host-nemo_session"]
         assert after.value != before.value
         redeem(new_ticket)
         stale = Request(endpoint + "/player/growid/validate/checktoken",
                         b"refreshToken=fixture&clientData=fixture",
-                        {"Cookie": f"{before.name}={before.value}"})
+                        {"Cookie": f"{before.name}={before.value}; __Host-nemo_form={token}"})
         without_jar = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
         with without_jar.open(stale, timeout=8) as response:
             assert json.load(response)["status"] == "error"
-            assert "Max-Age=0" in response.headers["Set-Cookie"]
+            assert "Max-Age=0" in ",".join(response.headers.get_all("Set-Cookie"))
         expired_resume = Request(endpoint + "/player/growid/login/validate",
                                  urlencode(dict(type="resume", _token=token)).encode(),
-                                 {"Cookie": f"{before.name}={before.value}"})
+                                 {"Cookie": f"{before.name}={before.value}; __Host-nemo_form={token}"})
         with without_jar.open(expired_resume, timeout=8) as response:
             page = response.read()
             assert b'name="password"' in page and b"Use saved login" not in page
-            assert "Max-Age=0" in response.headers["Set-Cookie"]
+            assert "Max-Age=0" in ",".join(response.headers.get_all("Set-Cookie"))
         with http.open(endpoint + "/player/growid/login/validate",
                        urlencode(dict(type="resume", _token=token)).encode(), timeout=8) as response:
             redeem(json.load(response)["token"].encode())

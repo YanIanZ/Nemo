@@ -82,7 +82,7 @@ fn authenticated(result: auth::LoginResult) -> Response<Full<Bytes>> {
 fn clear_saved_session(mut response: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
     response
         .headers_mut()
-        .insert(header::SET_COOKIE, session_cookie(None));
+        .append(header::SET_COOKIE, session_cookie(None));
     response
 }
 
@@ -119,6 +119,14 @@ async fn route(
             return Ok(cache.get(key, request.headers()));
         }
     }
+    if request.uri().path().starts_with("/player/")
+        && gateway
+            .as_ref()
+            .is_some_and(|g| !g.accepts(request.headers(), login))
+    {
+        return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
+    }
+    let form_cookie = auth::form_cookie(request.headers()).map(str::to_owned);
     let saved = auth::saved_session(request.headers()).map(str::to_owned);
     let had_cookie = saved.is_some();
     let method = request.method().clone();
@@ -154,18 +162,21 @@ async fn route(
             response
         }
         (&Method::GET | &Method::POST, "/player/login/dashboard") => match gateway {
-            Some(gateway) => html(StatusCode::OK, gateway.dashboard(saved.is_some())),
+            Some(gateway) => gateway.dashboard(saved.is_some(), form_cookie.as_deref()),
             None => html(StatusCode::SERVICE_UNAVAILABLE, "Login unavailable."),
         },
         (&Method::POST, "/player/growid/login/validate") => match gateway {
             Some(gateway) if content_type_ok => {
-                match gateway.login(&body, saved.as_deref()).await {
+                match gateway
+                    .login(&body, saved.as_deref(), form_cookie.as_deref())
+                    .await
+                {
                     Ok(result) => authenticated(result),
                     Err(StatusCode::UNAUTHORIZED)
                         if form_urlencoded::parse(&body)
                             .any(|(key, value)| key == "type" && value == "resume") =>
                     {
-                        clear_saved_session(html(StatusCode::OK, gateway.dashboard(false)))
+                        clear_saved_session(gateway.dashboard(false, form_cookie.as_deref()))
                     }
                     Err(status) => {
                         html(status, r#"{"status":"error","message":"Login rejected."}"#)
@@ -344,7 +355,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let gateway = cfg
         .control_socket
         .clone()
-        .map(auth::Gateway::new)
+        .map(|socket| auth::Gateway::new(socket, authority))
         .map(Arc::new);
     let trace_budget = Arc::new(AtomicUsize::new(if cfg.trace_auth { 100 } else { 0 }));
     gate.metrics.set_ready(true);

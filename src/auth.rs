@@ -35,12 +35,21 @@ fn cookie_safe(value: &str) -> bool {
 }
 
 pub fn saved_session(headers: &hyper::HeaderMap) -> Option<&str> {
+    cookie(headers, "__Host-nemo_session=")
+}
+
+pub fn form_cookie(headers: &hyper::HeaderMap) -> Option<&str> {
+    cookie(headers, "__Host-nemo_form=")
+        .filter(|s| s.len() == 48 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+fn cookie<'a>(headers: &'a hyper::HeaderMap, prefix: &str) -> Option<&'a str> {
     let mut tokens = headers
         .get_all(hyper::header::COOKIE)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(';'))
-        .filter_map(|entry| entry.trim().strip_prefix("__Host-nemo_session="));
+        .filter_map(|entry| entry.trim().strip_prefix(prefix));
     let token = tokens.next().filter(|value| cookie_safe(value))?;
     tokens.next().is_none().then_some(token)
 }
@@ -48,23 +57,47 @@ pub fn saved_session(headers: &hyper::HeaderMap) -> Option<&str> {
 pub struct Gateway {
     socket: PathBuf,
     worker: tokio::sync::Semaphore,
-    form_token: String,
+    authority: String,
 }
 
 impl Gateway {
-    pub fn new(socket: PathBuf) -> Self {
+    pub fn new(socket: PathBuf, authority: String) -> Self {
         Self {
             socket,
             worker: tokio::sync::Semaphore::new(1),
-            form_token: rand::rngs::OsRng
-                .sample_iter(Alphanumeric)
-                .take(48)
-                .map(char::from)
-                .collect(),
+            authority,
         }
     }
 
-    pub fn dashboard(&self, saved: bool) -> String {
+    pub fn accepts(&self, headers: &hyper::HeaderMap, check_origin: bool) -> bool {
+        let mut hosts = headers.get_all(hyper::header::HOST).iter();
+        if !hosts
+            .next()
+            .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(self.authority.as_bytes()))
+            || hosts.next().is_some()
+        {
+            return false;
+        }
+        let mut origins = headers.get_all(hyper::header::ORIGIN).iter();
+        !check_origin
+            || (origins.next().is_none_or(|h| {
+                h.as_bytes()
+                    .eq_ignore_ascii_case(format!("https://{}", self.authority).as_bytes())
+            }) && origins.next().is_none())
+    }
+
+    pub fn dashboard(
+        &self,
+        saved: bool,
+        cookie: Option<&str>,
+    ) -> hyper::Response<http_body_util::Full<hyper::body::Bytes>> {
+        let token = cookie.map(str::to_owned).unwrap_or_else(|| {
+            rand::rngs::OsRng
+                .sample_iter(Alphanumeric)
+                .take(48)
+                .map(char::from)
+                .collect()
+        });
         let resume = if saved {
             r#"<form class="resume" method="post" action="/player/growid/login/validate">
 <input type="hidden" name="_token" value="{{FORM_TOKEN}}">
@@ -73,12 +106,25 @@ impl Gateway {
         } else {
             ""
         };
-        include_str!("dashboard.html")
+        let page = include_str!("dashboard.html")
             .replace("{{SAVED_FORM}}", resume)
-            .replace("{{FORM_TOKEN}}", &self.form_token)
+            .replace("{{FORM_TOKEN}}", &token);
+        let mut response = super::html(StatusCode::OK, page);
+        response.headers_mut().append(
+            hyper::header::SET_COOKIE,
+            format!("__Host-nemo_form={token}; Path=/; Secure; HttpOnly; SameSite=Strict")
+                .parse()
+                .unwrap(),
+        );
+        response
     }
 
-    pub async fn login(&self, body: &[u8], saved: Option<&str>) -> Result<LoginResult, StatusCode> {
+    pub async fn login(
+        &self,
+        body: &[u8],
+        saved: Option<&str>,
+        cookie: Option<&str>,
+    ) -> Result<LoginResult, StatusCode> {
         let mut form = std::collections::BTreeMap::new();
         for (key, value) in form_urlencoded::parse(body) {
             if !matches!(key.as_ref(), "_token" | "growId" | "password" | "type")
@@ -88,7 +134,11 @@ impl Gateway {
             }
         }
         let token = form.get("_token").ok_or(StatusCode::FORBIDDEN)?;
-        if !bool::from(token.as_bytes().ct_eq(self.form_token.as_bytes())) {
+        if !bool::from(
+            token
+                .as_bytes()
+                .ct_eq(cookie.ok_or(StatusCode::FORBIDDEN)?.as_bytes()),
+        ) {
             return Err(StatusCode::FORBIDDEN);
         }
         if form.get("type").is_some_and(|value| value == "resume") {
@@ -240,7 +290,7 @@ mod tests {
             .unwrap();
         let socket = root.join("qa");
         let listener = UnixListener::bind(&socket).unwrap();
-        let gateway = Gateway::new(socket.clone());
+        let gateway = Gateway::new(socket.clone(), "localhost".into());
         for (op, reply) in [
             (1, &b"\x02ok"[..]),
             (3, b"\x01a\x01a"),

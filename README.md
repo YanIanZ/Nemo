@@ -96,3 +96,14 @@ List only intentionally distributable files in trusted directories. Keys use
 ASCII letters, digits, hyphen, underscore, dot and slash without hidden or
 empty components. Files are limited to 4 MiB each and 16 MiB combined.
 Changes require restart. GET supports If-None-Match. Misses return 404 locally.
+
+### Browser and protocol QA
+
+On macOS run `python3 -B tests/kelp_qa.py ../Kelp/target --protocol 230 --webkit`
+and repeat with 228. The Swift 6 probe uses a nonpersistent WKWebView and
+pins the ephemeral localhost leaf only in that view. It passes tickets to the
+independent world client over stdin. This does not change system trust.
+
+The Rust dashboard requires cookies. Keep the secure host-only form cookie
+with its matching hidden field. Use the advertised login authority for player
+routes. A supplied credential POST Origin must match that HTTPS authority.
