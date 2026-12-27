@@ -3,8 +3,8 @@
 Nemo serves HTTPS discovery for local Kelp QA. It accepts POST requests at
 `/growtopia/server_data.php` and advertises the loopback UDP endpoint supplied
 at launch. Nemo and Kelp run as separate processes. Nemo uses the Python 3
-standard library and requires a TLS certificate and private key. Login and
-account handling are outside the discovery route.
+standard library and requires a TLS certificate and private key. With `--control-socket`, Nemo serves the QA login dashboard and forwards login
+and registration to Kelp over its Unix socket.
 
 ```sh
 python3 -B nemo.py --cert /path/to/discovery.crt --key /path/to/discovery.key \
@@ -25,8 +25,8 @@ changing hosts. Stock-client discovery uses HTTPS port 443 and a certificate
 trusted by the client.
 
 The Wureta reference also serves a login dashboard, credential submission at
-`/player/growid/login/validate`, and a checktoken route. Nemo currently serves
-discovery only. For Kelp compatibility, credentials must be verified through
-the private Kelp control socket, and the response must deliver a short-lived
-Kelp ticket. The legacy response format includes an encoded reusable password
+`/player/growid/login/validate`, and a checktoken route. Nemo serves
+discovery and fresh-account authentication through the private Kelp control
+socket. The HTTPS response delivers the short-lived Kelp ticket. Saved-token
+refresh requires a fresh login. Official client interoperability remains open. The legacy response format includes an encoded reusable password
 and is unsuitable for Kelp's UDP authentication.
