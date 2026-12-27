@@ -5,6 +5,7 @@ resolver = "2"
 name = "nemo"
 version = "0.1.0-dev"
 edition = "2021"
+license-file = "LICENSE"
 publish = false
 
 [dependencies]

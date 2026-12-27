@@ -1,5 +1,14 @@
 # Nemo
 
+Nemo is a Rust rewrite and upgrade of Wureta HTTPS built with
+[Comfort Framework](https://github.com/YanIanZ/Comfort). It handles HTTPS
+discovery and login for Kelp QA.
+
+Nemo uses [A2NC 1.0](LICENSE), a custom source-available license that adds
+restrictions on Claude usage to the Apache License 2.0 terms.
+
+## Python reference implementation
+
 Nemo serves HTTPS discovery for local Kelp QA. It accepts POST requests at
 `/growtopia/server_data.php` and advertises the loopback UDP endpoint supplied
 at launch. Nemo and Kelp run as separate processes. Nemo uses the Python 3
