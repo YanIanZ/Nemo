@@ -36,7 +36,7 @@ trusted by the client.
 The Wureta reference also serves a login dashboard, credential submission at
 `/player/growid/login/validate`, and a checktoken route. Nemo serves
 discovery and fresh-account authentication through the private Kelp control
-socket. The HTTPS response delivers the short-lived Kelp ticket. Rust rotates the HTTPS cookie on saved login. The Python reference requires fresh login. Official client interoperability remains open. The legacy response format includes an encoded reusable password
+socket. The HTTPS response delivers the short-lived Kelp ticket. Rust rotates the HTTPS cookie on saved login. The Python reference requires fresh login. See the macOS QA evidence below. The legacy response format includes an encoded reusable password
 and is unsuitable for Kelp's UDP authentication.
 
 ## Rust foundation
@@ -158,3 +158,6 @@ The optional filter requires a single User-Agent containing UbiServices or
 Growtopia. This is a compatibility filter only. Up to four named IPv4
 loopback targets reuse the same login authority. The maintenance message is
 a single record of at most 256 bytes.
+
+See [macOS client QA](docs/CLIENT_QA.md) for the 5.63 check, KELP world
+selection and the read-only tilesheet preflight. No client assets are included.

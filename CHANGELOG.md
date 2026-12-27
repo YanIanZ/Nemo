@@ -34,3 +34,5 @@ Added opt-in loopback HTTPS cache misses with separate Comfort client TLS, allow
 Added /healthz, operator-triggered Sentinel reports, handler latency buckets and in-flight drain regression.
 
 Added configuration preflight, advertised login port override, opt-in client filtering and bounded beta discovery records.
+
+Verified macOS 5.63 world rendering on protocol 230. Added a read-only client cache preflight and corrected cookie issuance tracing.

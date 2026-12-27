@@ -1,10 +1,9 @@
-# Release blockers
+# Remaining release blockers
 
-1. Install a matching, trusted TLS identity in the authorized client test
-   environment and expose the local QA service on port 443.
-2. Verify what the official WebView forwards to ENet. Rust Nemo has passed
-   the separate HTTPS-to-Kelp ticket regression. The legacy token includes reusable credential material.
-3. Confirm the target client build and protocol. The Wureta reference labels
-   5.63 as protocol 230, and Kelp QA passed synthetic 228 and 230.
-4. Kelp needs client-compatible map and spawn packets, observer synchronization,
-   two-client disconnect and reconnect evidence, and actual world rendering.
+1. Kelp QA accepts only KELP. START can stall without a response.
+2. Verify two real clients, observer synchronization, authoritative movement,
+   disconnect, restart and reconnect. See [client evidence](docs/CLIENT_QA.md).
+3. Isolate the intermittent HTTP login failure seen in one integration rerun.
+   Preserve status and timing without retaining any credential material.
+4. Before public ingress, review deployment permissions, external proxy policy,
+   capacity, certificate supervision, dependency audit and recovery drills.

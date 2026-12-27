@@ -4,6 +4,6 @@ See [progress](NEMO_PROGRESS.md), [technical debt](NEMO_TECHNICAL_DEBT.md) and
 [compatibility](NEMO_COMPATIBILITY_MATRIX.md).
 
 - Current QA covers TLS reload, bounded HTTP/1, local cache and Kelp ticket handoff.
-- Next validate official WebView and protocol behavior in an authorized QA environment.
-- Evaluate cache upstream policy, private diagnostics and operator controls separately.
+- Stock macOS 5.63 rendered KELP on protocol 230. Resolve the START join stall in Kelp.
+- Local origin and signal diagnostics are tested. Evaluate external origin policy separately.
 - Require multiplayer rendering, reconnect, load, fuzz and recovery evidence before stable release.

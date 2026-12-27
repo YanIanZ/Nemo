@@ -72,6 +72,26 @@ fn session_cookie(value: Option<&str>) -> header::HeaderValue {
     .expect("validated cookie token")
 }
 
+fn issued_session(headers: &hyper::HeaderMap) -> bool {
+    headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter_map(|s| s.split(';').next())
+        .filter_map(|s| s.split_once('='))
+        .any(|(name, value)| name == auth::SESSION_COOKIE && !value.is_empty())
+}
+
+#[test]
+fn trace_distinguishes_form_and_session_cookies() {
+    let mut headers = hyper::HeaderMap::new();
+    headers.append(header::SET_COOKIE, "__Host-nemo_form=test".parse().unwrap());
+    headers.append(header::SET_COOKIE, session_cookie(None));
+    assert!(!issued_session(&headers));
+    headers.append(header::SET_COOKIE, session_cookie(Some("token")));
+    assert!(issued_session(&headers));
+}
+
 fn authenticated(result: auth::LoginResult) -> Response<Full<Bytes>> {
     let mut response = html(StatusCode::OK, result.body());
     response.headers_mut().insert(
@@ -261,7 +281,7 @@ async fn route(
                 serde_json::json!({
                     "event": "qa_auth", "endpoint": endpoint, "method": method,
                     "has_session_cookie": had_cookie, "status": response.status().as_u16(),
-                    "issued_session_cookie": response.headers().contains_key(header::SET_COOKIE),
+                    "issued_session_cookie": issued_session(response.headers()),
                 })
             );
         }

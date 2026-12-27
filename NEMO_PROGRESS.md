@@ -48,8 +48,8 @@ Review each branch against its predecessor in this order. No remote PRs yet.
 3. dev/tls-lifecycle → dev/kelp-contract
 4. dev/kelp-contract → dev/local-cache
 
-Development remains 0.1.0-dev. No release boundary declared. Next verify
-stock-client WebView behavior with a trusted QA identity and confirm protocol.
+Development remains 0.1.0-dev. No release boundary declared. At this checkpoint the next planned test was
+stock-client WebView behavior with a trusted QA identity and protocol confirmation.
 
 5. dev/local-cache → dev/browser-boundary. Both 228 and 230 passed the macOS
    WKWebView registration and automatic saved login test through independent
@@ -62,3 +62,18 @@ stock-client WebView behavior with a trusted QA identity and confirm protocol.
 7. dev/cache-origin → dev/operations. Local smoke test passed 80 health responses with 8 workers, login rate recovery, SIGUSR1 counts and SIGTERM during a partially sent discovery body. No throughput guarantee.
 
 8. dev/operations → dev/discovery-profiles. Seven Rust tests passed, including optional UA filtering, record injection rejection and advertised port selection. Preflight validates files before bind.
+
+9. dev/discovery-profiles → dev/client-qa. Supersedes the earlier synthetic-only
+   evidence. [5.63 client report](docs/CLIENT_QA.md) covers official login,
+   protocol 230, saved cookie, world rendering, local texture recovery and
+   a concurrent independent ENet client. No player import. The stock run used
+   1f74530. The follow-up corrects cookie tracing and adds cache diagnostics.
+
+## Verification at client QA checkpoint
+
+Eight Rust tests and one Python cache test passed, along with fmt, Clippy
+with warnings denied, locked build, HTTPS and operations, loopback origin,
+and separate WebKit plus ENet runs with 230 and 228. One earlier rerun failed
+during login. The failure did not recur in two subsequent paired runs or in
+the independent client against the active stock-client instance. Cause unknown.
+No release or upstream changes. Review outstanding gates in BLOCKERS.md.
