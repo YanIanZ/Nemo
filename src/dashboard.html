@@ -51,6 +51,9 @@
   }
   input:focus { border-color: #ffda81; }
   :focus-visible { outline: 2px solid #ffda81; outline-offset: 2px; }
+  .resume { margin-bottom: 14px; }
+  .remember { display: flex; align-items: center; gap: 8px; font-size: .85rem; }
+  .remember input { appearance: auto; -webkit-appearance: auto; min-height: auto; width: auto; }
   .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
   button { flex: 1 1 auto; padding: 8px 12px; border: 1px solid #7aaec4; cursor: pointer; font-weight: 650; }
   button[value="log"] { background: #ffd16d; color: #29200c; border-color: #ffe39e; }
@@ -97,6 +100,7 @@
 <body>
 <main aria-labelledby="heading">
   <h1 id="heading">Nemo</h1>
+  {{SAVED_FORM}}
   <form method="post" action="/player/growid/login/validate">
     <input type="hidden" name="_token" value="{{FORM_TOKEN}}">
     <div class="field">
@@ -113,6 +117,7 @@
              aria-describedby="password-hint">
       <small id="password-hint">At least 12 characters for a new account</small>
     </div>
+    <label class="remember"><input type="checkbox" name="remember" value="1"> Remember me on this Mac</label>
     <div class="actions">
       <button type="submit" name="type" value="log">Log in</button>
       <button type="submit" name="type" value="reg">Create account</button>
@@ -129,10 +134,10 @@
   </div>
 </main>
 <script>
-  const form = document.querySelector("form");
+  const forms = document.querySelectorAll("form");
   const waiting = document.querySelector(".waiting");
   let submitting = false;
-  form.addEventListener("submit", (event) => {
+  for (const form of forms) form.addEventListener("submit", (event) => {
     if (submitting) {
       event.preventDefault();
       return;
@@ -141,11 +146,11 @@
     waiting.hidden = false;
     waiting.querySelector("p").textContent =
       event.submitter && event.submitter.value === "reg" ? "Creating account…" : "Signing in…";
-    form.hidden = true;
+    for (const item of forms) item.hidden = true;
   });
   window.addEventListener("pageshow", () => {
     submitting = false;
-    form.hidden = false;
+    for (const form of forms) form.hidden = false;
     waiting.hidden = true;
   });
 </script>

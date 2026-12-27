@@ -1,13 +1,14 @@
 """Run HTTPS registration, login, and ENet ticket redemption against local QA."""
 import argparse
 import json
+from http.cookiejar import CookieJar
 import re
 import secrets
 import ssl
 import subprocess
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
-from urllib.request import HTTPSHandler, ProxyHandler, build_opener
+from urllib.request import HTTPSHandler, HTTPCookieProcessor, ProxyHandler, Request, build_opener
 
 
 def main():
@@ -16,11 +17,13 @@ def main():
     parser.add_argument("certificate")
     parser.add_argument("client")
     parser.add_argument("udp_port")
+    parser.add_argument("--saved-world", action="store_true")
     args = parser.parse_args()
     if urlsplit(args.url).scheme != "https":
         parser.error("Nemo URL must use HTTPS")
     context = ssl.create_default_context(cafile=args.certificate)
-    http = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
+    cookies = CookieJar()
+    http = build_opener(ProxyHandler({}), HTTPSHandler(context=context), HTTPCookieProcessor(cookies))
     endpoint = args.url.rstrip("/")
     with http.open(endpoint + "/player/login/dashboard", timeout=8) as response:
         page = response.read()
@@ -31,8 +34,11 @@ def main():
     username = "Qa" + secrets.token_hex(6)
     password = secrets.token_urlsafe(24)
 
-    def submit(action, secret, form_token):
-        body = urlencode(dict(type=action, growId=username, password=secret, _token=form_token))
+    def submit(action, secret, form_token, remember=False):
+        fields = dict(type=action, growId=username, password=secret, _token=form_token)
+        if remember:
+            fields["remember"] = "1"
+        body = urlencode(fields)
         with http.open(endpoint + "/player/growid/login/validate", body.encode(), timeout=8) as response:
             if response.headers.get_content_type() != "text/html":
                 raise RuntimeError("unexpected login media type")
@@ -51,7 +57,9 @@ def main():
         argv = [args.client, args.udp_port]
         if deny:
             argv.append("deny")
-        subprocess.run(argv, input=ticket, check=True, timeout=7)
+        elif args.saved_world:
+            argv.append("world")
+        subprocess.run(argv, input=ticket, check=True, timeout=22 if args.saved_world else 7)
 
     denied("reg", password, "invalid", 403)
     ticket = submit("reg", password, token)
@@ -60,7 +68,28 @@ def main():
     redeem(ticket)
     redeem(ticket, deny=True)
     denied("log", "invalid-password", token, 401)
-    redeem(submit("log", password, token))
+    if args.saved_world:
+        redeem(submit("log", password, token, remember=True))
+        before, = cookies
+        assert before.secure and before.has_nonstandard_attr("HttpOnly")
+        with http.open(endpoint + "/player/login/dashboard", timeout=8) as response:
+            assert b"Use saved login" in response.read()
+        with http.open(endpoint + "/player/growid/validate/checktoken",
+                       b"refreshToken=used-game-ticket&clientData=fixture", timeout=8) as response:
+            new_ticket = json.load(response)["token"].encode()
+        after, = cookies
+        assert after.value != before.value
+        redeem(new_ticket)
+        stale = Request(endpoint + "/player/growid/validate/checktoken",
+                        b"refreshToken=fixture&clientData=fixture",
+                        {"Cookie": f"{before.name}={before.value}"})
+        with http.open(stale, timeout=8) as response:
+            assert json.load(response)["status"] == "error"
+        with http.open(endpoint + "/player/growid/login/validate",
+                       urlencode(dict(type="resume", _token=token)).encode(), timeout=8) as response:
+            redeem(json.load(response)["token"].encode())
+    else:
+        redeem(submit("log", password, token))
     print("HTTPS registration, login, credential rejection, and ENet ticket replay regression passed")
 
 

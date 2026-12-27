@@ -54,3 +54,10 @@ The Rust login route uses the optional Kelp control socket. Run
 against a local Kelp QA server and Rust Nemo instance to test registration, login,
 credential rejection and single-use ticket redemption. Use a disposable account store.
 See [release blockers](BLOCKERS.md) for the official client acceptance gate.
+
+**Remember me on this Mac** enables a separate browser session for up to 15
+minutes while Kelp remains running. The returned game token can still be used
+only once. On a subsequent visit, a WebView that retained the cookie shows
+**Use saved login**. Run the integration script with `--saved-world` against
+Kelp configured for native catalog and world QA to verify refresh rotation and
+map delivery using the independent client.

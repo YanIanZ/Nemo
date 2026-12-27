@@ -10,3 +10,6 @@ Restyled the Kelp WebView login form for narrow and short windows, with readable
 labels, visible keyboard focus, and distinct login and registration actions.
 
 Updated the WebView palette to blue and gold while retaining the responsive login panel.
+
+Added opt-in remembered login with rotating, HTTPS-only browser sessions and
+independent single-use Kelp admission tickets.

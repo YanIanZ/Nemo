@@ -56,11 +56,31 @@ fn html(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
     response
 }
 
+fn authenticated(result: auth::LoginResult) -> Response<Full<Bytes>> {
+    let cookie = match result.refresh.as_deref() {
+        Some(token) => format!(
+            "{}={token}; Path=/; Max-Age=900; Secure; HttpOnly; SameSite=Strict",
+            auth::SESSION_COOKIE
+        ),
+        None => format!(
+            "{}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict",
+            auth::SESSION_COOKIE
+        ),
+    };
+    let mut response = html(StatusCode::OK, result.body());
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        header::HeaderValue::from_str(&cookie).expect("validated cookie token"),
+    );
+    response
+}
+
 async fn route(
     request: Request<Incoming>,
     discovery: Bytes,
     gateway: Option<Arc<auth::Gateway>>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
+    let saved = auth::saved_session(request.headers()).map(str::to_owned);
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     let content_type_ok = request
@@ -94,14 +114,18 @@ async fn route(
             response
         }
         (&Method::GET | &Method::POST, "/player/login/dashboard") => match gateway {
-            Some(gateway) => html(StatusCode::OK, gateway.dashboard()),
+            Some(gateway) => html(StatusCode::OK, gateway.dashboard(saved.is_some())),
             None => html(StatusCode::SERVICE_UNAVAILABLE, "Login unavailable."),
         },
         (&Method::POST, "/player/growid/login/validate") => match gateway {
-            Some(gateway) if content_type_ok => match gateway.login(&body).await {
-                Ok(result) => html(StatusCode::OK, result),
-                Err(status) => html(status, r#"{"status":"error","message":"Login rejected."}"#),
-            },
+            Some(gateway) if content_type_ok => {
+                match gateway.login(&body, saved.as_deref()).await {
+                    Ok(result) => authenticated(result),
+                    Err(status) => {
+                        html(status, r#"{"status":"error","message":"Login rejected."}"#)
+                    }
+                }
+            }
             Some(_) => html(
                 StatusCode::UNSUPPORTED_MEDIA_TYPE,
                 "Unsupported form encoding.",
@@ -116,10 +140,19 @@ async fn route(
             );
             response
         }
-        (&Method::POST, "/player/growid/validate/checktoken") => html(
-            StatusCode::OK,
-            r#"{"status":"error","message":"Sign in again."}"#,
-        ),
+        (&Method::POST, "/player/growid/validate/checktoken") => match gateway {
+            Some(gateway) if saved.is_some() => match gateway.resume(saved.as_deref()).await {
+                Ok(result) => authenticated(result),
+                Err(_) => html(
+                    StatusCode::OK,
+                    r#"{"status":"error","message":"Sign in again."}"#,
+                ),
+            },
+            _ => html(
+                StatusCode::OK,
+                r#"{"status":"error","message":"Sign in again."}"#,
+            ),
+        },
         (&Method::GET, "/player/validate/close") => {
             html(StatusCode::OK, "<script>window.close();</script>")
         }
