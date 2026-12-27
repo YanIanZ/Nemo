@@ -36,13 +36,19 @@
   input, button { min-height: 44px; font: inherit; border-radius: 6px; }
   input {
     width: 100%;
-    border: 1px solid #82adbf;
+    appearance: none;
+    -webkit-appearance: none;
+    border: 2px solid #79a8bd;
+    border-radius: 2px;
     padding: 8px 12px;
-    color: inherit;
-    background: #102f40;
+    color: #f5fbff;
+    background: #204e65;
+    box-shadow: inset 2px 2px #102e40, inset -2px -2px #325f76;
+    font-weight: 600;
     caret-color: #ffe2a2;
     color-scheme: dark;
   }
+  input:focus { border-color: #ffda81; }
   :focus-visible { outline: 2px solid #ffda81; outline-offset: 2px; }
   .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
   button { flex: 1 1 auto; padding: 8px 12px; border: 1px solid #7aaec4; cursor: pointer; font-weight: 650; }
