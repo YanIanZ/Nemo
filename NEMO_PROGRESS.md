@@ -18,3 +18,10 @@ Baseline 931c3db. Comfort main 1792ba9 matches Cargo.lock. Legacy main
 
 The Python reference uses op 2 and fresh login. Rust already uses ops 3/4,
 a rotating cookie and dashboard auto-resume. Preserve Rust behavior.
+
+## Local checks
+
+Shield burst/refill and overload recovery tests passed. tests/https.sh passed
+for discovery, SNI, redirect, oversized form, 16-request reuse, failed batch
+rollback, successful two-identity rotation and SIGTERM. Clippy passed with
+warnings denied. Rotation uses the original config paths.

@@ -20,3 +20,5 @@ An expired saved session returns to the sign-in form.
 ## Development changes
 
 Added Comfort Shield admission before TLS and request bodies, independent login limits and local Sentinel shutdown reporting.
+
+Added transactional PEM rotation, bounded HTTP/1.1 reuse and SIGTERM draining.

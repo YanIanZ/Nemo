@@ -268,12 +268,9 @@ fn read_pem(path: &Path, private: bool) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::args_os()
-        .nth(1)
-        .ok_or("usage: nemo CONFIG.json")?;
-    let cfg = config::Config::load(Path::new(&path))?;
+fn load_tls(
+    cfg: &config::Config,
+) -> Result<(TlsAcceptor, i64), Box<dyn std::error::Error + Send + Sync>> {
     let certificates = TlsCertManager::from_pem_bytes(
         &read_pem(&cfg.certificate, false)?,
         &read_pem(&cfg.private_key, true)?,
@@ -288,11 +285,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut tls = (*certificates.build_server_config(true)?).clone();
     tls.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let acceptor = TlsAcceptor::from(Arc::new(tls));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs() as i64;
+    let remaining = certificates.earliest_expiry_remaining_secs(now);
+    if remaining <= 0 {
+        return Err("expired TLS identity".into());
+    }
+    Ok((TlsAcceptor::from(Arc::new(tls)), remaining))
+}
+
+#[cfg(unix)]
+fn signal(kind: tokio::signal::unix::SignalKind) -> io::Result<tokio::signal::unix::Signal> {
+    tokio::signal::unix::signal(kind)
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let path = std::env::args_os()
+        .nth(1)
+        .ok_or("usage: nemo CONFIG.json")?;
+    let cfg = config::Config::load(Path::new(&path))?;
+    let cfg = Arc::new(cfg);
+    let (mut acceptor, expiry) = load_tls(&cfg)?;
+    let gate = Arc::new(admission::Admission::new());
+    gate.metrics.set_tls_expiry_remaining_secs(expiry);
+    let mut reload = JoinSet::new();
+    #[cfg(unix)]
+    let mut hup = signal(tokio::signal::unix::SignalKind::hangup())?;
+    #[cfg(unix)]
+    let mut term = signal(tokio::signal::unix::SignalKind::terminate())?;
+    let (stop, _) = tokio::sync::watch::channel(false);
     let listener = TcpListener::bind(cfg.listen).await?;
     let local = listener.local_addr()?;
     let authority = if local.port() == 443 {
-        cfg.login_host
+        cfg.login_host.clone()
     } else {
         format!("{}:{}", cfg.login_host, local.port())
     };
@@ -306,35 +333,97 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{}",
         serde_json::json!({"event":"ready","listen":local.to_string()})
     );
-    let gateway = cfg.control_socket.map(auth::Gateway::new).map(Arc::new);
+    let gateway = cfg
+        .control_socket
+        .clone()
+        .map(auth::Gateway::new)
+        .map(Arc::new);
     let trace_budget = Arc::new(AtomicUsize::new(if cfg.trace_auth { 100 } else { 0 }));
-    let gate = Arc::new(admission::Admission::new());
     gate.metrics.set_ready(true);
     let mut tasks = JoinSet::new();
-    let shutdown = tokio::signal::ctrl_c();
+    let shutdown = async {
+        #[cfg(unix)]
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = term.recv() => Ok(()),
+        }
+        #[cfg(not(unix))]
+        tokio::signal::ctrl_c().await
+    };
     tokio::pin!(shutdown);
     let mut accepted = 0u64;
     loop {
         tokio::select! {
             signal = &mut shutdown => { signal?; break; }
-            Some(_) = tasks.join_next() => {}
+            _ = async {
+                #[cfg(unix)]
+                hup.recv().await;
+                #[cfg(not(unix))]
+                std::future::pending::<()>().await;
+            }, if reload.is_empty() => {
+                let cfg = cfg.clone();
+                reload.spawn_blocking(move || load_tls(&cfg));
+            }
+            Some(result) = reload.join_next() => {
+                let ok = if let Ok(Ok((next, expiry))) = result {
+                    acceptor = next;
+                    gate.metrics.set_tls_expiry_remaining_secs(expiry);
+                    true
+                } else {
+                    gate.metrics.record_error(comfort_core::ErrorKind::Tls);
+                    false
+                };
+                println!("{}", serde_json::json!({"event":"tls_reload","ok":ok}));
+            }
+            Some(result) = tasks.join_next() => {
+                if result.is_err() { gate.metrics.record_error(comfort_core::ErrorKind::Internal); }
+                gate.metrics.set_active_connections(tasks.len() as u64);
+            }
             incoming = listener.accept(), if tasks.len() < CONNECTIONS => {
                 let (tcp, peer) = incoming?;
                 if !gate.connect(peer.ip(), tasks.len()) { continue; }
+                gate.metrics.set_active_connections(tasks.len() as u64 + 1);
                 let gate = gate.clone();
+                let mut stopping = stop.subscribe();
                 accepted = accepted.saturating_add(1);
                 let acceptor = acceptor.clone();
                 let discovery = discovery.clone();
                 let gateway = gateway.clone();
                 let trace_budget = trace_budget.clone();
                 tasks.spawn(async move {
-                    if let Ok(Ok(tls)) = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)).await {
-                        let mut http = http1::Builder::new();
-                        http.timer(TokioTimer::new()).header_read_timeout(REQUEST_TIMEOUT)
-                            .max_buf_size(8192).keep_alive(false);
-                        let connection = http.serve_connection(
-                            TokioIo::new(tls), service_fn(move |request| route(request, discovery.clone(), gateway.clone(), trace_budget.clone(), gate.clone(), peer.ip())),
-                        );
+                    let tls = tokio::select! {
+                        _ = stopping.changed() => return,
+                        result = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)) => match result {
+                            Ok(Ok(tls)) => tls,
+                            _ => { gate.metrics.record_error(comfort_core::ErrorKind::Tls); return; }
+                        }
+                    };
+                    let mut http = http1::Builder::new();
+                    http.timer(TokioTimer::new()).header_read_timeout(REQUEST_TIMEOUT)
+                        .max_buf_size(8192).keep_alive(true);
+                    let count = AtomicUsize::new(0);
+                    let service = service_fn(|request| {
+                        let last = count.fetch_add(1, Ordering::Relaxed) >= 15;
+                        let work = route(request, discovery.clone(), gateway.clone(), trace_budget.clone(), gate.clone(), peer.ip());
+                        async move {
+                            let mut response = timeout(REQUEST_TIMEOUT, work).await.unwrap_or_else(|_| Ok(reply(StatusCode::REQUEST_TIMEOUT, Bytes::new())))?;
+                            if last || response.status() == StatusCode::REQUEST_TIMEOUT {
+                                response.headers_mut().insert(header::CONNECTION, header::HeaderValue::from_static("close"));
+                            }
+                            Ok::<_, Infallible>(response)
+                        }
+                    });
+                    let connection = http.serve_connection(TokioIo::new(tls), service);
+                    tokio::pin!(connection);
+                    let result = tokio::select! {
+                        result = &mut connection => Some(result),
+                        _ = stopping.changed() => None,
+                        _ = tokio::time::sleep(Duration::from_secs(15)) => None,
+                    };
+                    if let Some(result) = result {
+                        if result.is_err() { gate.metrics.record_error(comfort_core::ErrorKind::Transport); }
+                    } else {
+                        connection.as_mut().graceful_shutdown();
                         let _ = timeout(REQUEST_TIMEOUT, connection).await;
                     }
                 });
@@ -343,7 +432,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     gate.metrics.set_ready(false);
     drop(listener);
+    stop.send_replace(true);
     while tasks.join_next().await.is_some() {}
+    gate.metrics.set_active_connections(0);
     gate.report();
     println!(
         "{}",

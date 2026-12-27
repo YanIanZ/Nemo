@@ -12,3 +12,11 @@ and simulation lifecycle are independent of the HTTPS service.
 
 The Rust listener accepts loopback traffic only. On SIGINT it stops accepting
 and waits for in-flight connections to finish within their existing deadlines.
+
+Comfort Shield checks TCP peers before TLS, then budgets each HTTP request
+and expensive auth POST separately. Sentinel records bounded counters.
+A single blocking worker stages a full Comfort TLS manager on SIGHUP.
+The accept loop installs a successful generation for future connections.
+HTTP/1.1 reuses a connection for up to 16 requests or 15 seconds before drain.
+Headers and handler work each have five-second deadlines. Drain allows up to
+five seconds for an active response. SIGTERM also initiates shutdown on Unix.

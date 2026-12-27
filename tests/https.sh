@@ -61,7 +61,43 @@ assert body["status"] == "error"
 assert "token" not in body
 PYTEST
 "${curl_qa[@]}" -f "$base/player/validate/close" | rg -Fq 'window.close();'
-kill -INT "$pid"
+python3 - "$port" "$tmp/cert.pem" <<'REUSE'
+import http.client, ssl, sys
+conn = http.client.HTTPSConnection("localhost", int(sys.argv[1]), timeout=4,
+    context=ssl.create_default_context(cafile=sys.argv[2]))
+conn.connect()
+original = conn.sock
+for i in range(16):
+    conn.request("POST", "/growtopia/server_data.php", b"")
+    response = conn.getresponse()
+    assert response.status == 200 and response.read().startswith(b"server|")
+    assert conn.sock is (original if i < 15 else None)
+REUSE
+rotate() {
+    local name=$1 prefix=$2
+    openssl req -x509 -nodes -days 1 -newkey rsa:2048 -subj "/CN=$name" \
+        -addext "subjectAltName=DNS:$name" -keyout "$tmp/${prefix}key.pem" \
+        -out "$tmp/${prefix}cert.pem" 2>"$tmp/rotate.log"
+}
+reload_tls() {
+    kill -HUP "$pid"
+    for ((i=0; i<100; i++)); do
+        if rg -q '"event":"tls_reload","ok":'"$1"  "$tmp/log"; then return; fi
+        sleep .05
+    done
+    return 1
+}
+cp "$tmp/cert.pem" "$tmp/old.pem"
+rotate localhost ""
+cp "$tmp/key.pem" "$tmp/sni-key.pem"
+reload_tls false
+curl --noproxy '*' --resolve "localhost:$port:127.0.0.1" --cacert "$tmp/old.pem" --max-time 5 -fsS -X POST "$url" | cmp "$tmp/expected" -
+rotate nemo.test sni-
+reload_tls true
+"${curl_qa[@]}" -f -X POST "$url" | cmp "$tmp/expected" -
+curl --noproxy '*' --resolve "nemo.test:$port:127.0.0.1" --cacert "$tmp/sni-cert.pem" \
+    --max-time 5 -fsS -X POST "https://nemo.test:$port/growtopia/server_data.php" | cmp "$tmp/expected" -
+kill -TERM "$pid"
 wait "$pid"
 pid=
 rg -q '"event":"shutdown"' "$tmp/log"

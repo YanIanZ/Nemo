@@ -2,7 +2,7 @@
 
 The Rust listener accepts loopback only, validates TLS key file modes on Unix,
 caps concurrent connection tasks at 64, applies a three-second handshake
-deadline and a five-second HTTP deadline, and bounds discovery bodies to 4096
+deadline and five-second header and handler deadlines, and bounds discovery bodies to 4096
 bytes. The executable emits lifecycle events without request data.
 
 The Python QA login path and Rust discovery path are local test tools. A public

@@ -70,3 +70,14 @@ once. On return, a WebView that retained the cookie attempts saved login
 automatically. Run the integration script with `--saved-world` against
 Kelp configured for native catalog and world QA to verify refresh rotation and
 map delivery using the independent client.
+
+## Rust operations
+
+Add an optional lowercase SNI map to the JSON, for example
+`"sni":{"nemo.test":{"certificate":"/qa/test.pem","private_key":"/qa/test.key"}}`.
+Keep keys private (0600). On Unix replace PEM files at their configured
+paths and send `kill -HUP PID`. Check the tls_reload JSON event for ok=true.
+Failure retains the previous set. Restart to change paths or domain names.
+SIGINT or SIGTERM stops admission and drains HTTP work. Shutdown emits local
+Sentinel metrics, including the earliest remaining certificate lifetime sampled
+at load. No HTTP metrics endpoint is exposed.
