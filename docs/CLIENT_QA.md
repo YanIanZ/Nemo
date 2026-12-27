@@ -42,9 +42,9 @@ showed connection messages without those warnings. Both inputs changed.
 The check covers length-prefixed c_items references and file presence only.
 It does not validate every asset or decode textures.
 
-Kelp listener.rs currently admits a join only for the exact name KELP.
-The stock default START can remain at Entering world. A fallback or explicit
-denial belongs to the Kelp listener. No game-specific routing was added to Nemo.
+The initial stock client run stalled on START. Kelp 42715c1 now resolves
+START to KELP and explicitly rejects invalid destination names. The paired
+ENet regression exercises the alias. Stock client retesting remains open.
 
 With the stock client connected in slot 0, the independent ENet regression
 joined the same loopback instance in slot 1 on protocol 230, received the

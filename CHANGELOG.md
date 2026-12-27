@@ -36,3 +36,5 @@ Added /healthz, operator-triggered Sentinel reports, handler latency buckets and
 Added configuration preflight, advertised login port override, opt-in client filtering and bounded beta discovery records.
 
 Verified macOS 5.63 world rendering on protocol 230. Added a read-only client cache preflight and corrected cookie issuance tracing.
+
+Added optional paired ENet regression for the KELP and START join paths.

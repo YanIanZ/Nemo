@@ -161,3 +161,17 @@ a single record of at most 256 bytes.
 
 See [macOS client QA](docs/CLIENT_QA.md) for the 5.63 check, KELP world
 selection and the read-only tilesheet preflight. No client assets are included.
+
+### Two-client QA
+
+Use matching Kelp server, host and client binaries from Kelp d98f538 or
+a compatible build. From that repository build with cargo build --locked and
+tools/build_transport.sh as documented in its docs/LISTENER.md. From Nemo run
+
+```sh
+python3 -B tests/kelp_qa.py ../Kelp/target --protocol 230 --observers
+```
+
+The first client joins KELP. The second joins START, the alias for KELP.
+The test checks local and remote spawn, movement with server-assigned IDs,
+and removal. The prior single-client mode remains available without the flag.

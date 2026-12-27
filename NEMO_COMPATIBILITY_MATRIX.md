@@ -18,4 +18,4 @@ and rust/src/http/{aio,app,stages}.rs. Scope is behavior only.
 | DNS | Narrow and full DoH disabled. Resolver policy required before forwarding. |
 | Operations | JSON config and signals. No legacy env/config.txt precedence, proxy chain, firewall or capture download. |
 | Observability | SIGUSR1 and shutdown Sentinel reports, handler latency buckets, healthz, bounded auth trace. No request payload capture. |
-| Game | Disposable ENet QA passed through map and OnSpawn. QA 228 and 230 passed. Stock macOS 5.63 accepted protocol 230 and rendered KELP. START stalls. Two-client observation and reconnect remain gates. |
+| Game | Disposable ENet QA passed through map and OnSpawn. QA 228 and 230 passed. Stock macOS 5.63 accepted protocol 230 and rendered KELP. Paired ENet clients verified START alias, mutual spawn, movement and removal. Two stock clients remain a gate. |

@@ -4,6 +4,7 @@ import json
 from http.cookiejar import CookieJar
 import re
 import secrets
+import select
 import ssl
 import subprocess
 from urllib.error import HTTPError
@@ -17,6 +18,7 @@ def main():
     parser.add_argument("certificate")
     parser.add_argument("client")
     parser.add_argument("udp_port")
+    parser.add_argument("--observers", action="store_true")
     parser.add_argument("--saved-world", action="store_true")
     args = parser.parse_args()
     if urlsplit(args.url).scheme != "https":
@@ -126,6 +128,28 @@ def main():
             redeem(json.load(response)["token"].encode())
     else:
         redeem(submit("log", password, token))
+    if args.observers:
+        # Separate fresh accounts. Neither ticket is sent to the other client.
+        tickets = []
+        for _ in range(2):
+            username = "Qa" + secrets.token_hex(6)
+            tickets.append(submit("reg", secrets.token_urlsafe(24), token))
+        with subprocess.Popen([args.client, args.udp_port, "observer"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as first:
+            try:
+                first.stdin.write(tickets[0])
+                first.stdin.close()
+                assert select.select([first.stdout], [], [], 12)[0]
+                if first.stdout.readline() != b"local\n":
+                    raise RuntimeError("first player did not spawn")
+                subprocess.run([args.client, args.udp_port, "entrant"], input=tickets[1],
+                               check=True, timeout=18)
+                if first.wait(timeout=6):
+                    raise RuntimeError("observer did not see movement and removal")
+            finally:
+                if first.poll() is None:
+                    first.kill()
+        print("KELP and START mutual spawn, movement and removal passed")
     print("HTTPS registration, login, credential rejection, and ENet ticket replay regression passed")
 
 

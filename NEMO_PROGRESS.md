@@ -77,3 +77,12 @@ and separate WebKit plus ENet runs with 230 and 228. One earlier rerun failed
 during login. The failure did not recur in two subsequent paired runs or in
 the independent client against the active stock-client instance. Cause unknown.
 No release or upstream changes. Review outstanding gates in BLOCKERS.md.
+
+10. dev/client-qa → dev/kelp-regression. Kelp dev/nemo-world-qa commits
+    42715c1 and d98f538 provide the START alias, explicit invalid-join response
+    and bounded observer notifications. On a clean staged export of Kelp,
+    21 Rust tests passed, one ignored. The external listener regression passed
+    concurrent movement, login, restart and shutdown. Nemo --observers passed
+    on protocols 228 and 230. Tests observed remote spawn in both directions,
+    one authoritative movement and departure. Stock rendering of a second
+    avatar remains unverified. Existing Kelp working edits were excluded.
