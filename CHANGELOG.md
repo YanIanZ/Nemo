@@ -28,3 +28,5 @@ Bound Kelp control work to one transaction, reject invalid acknowledgements and 
 Added opt-in bounded local cache with version aliases and SHA-256 ETags.
 
 Bound Rust forms to browser cookies and validated login authority and Origin. Added macOS WebKit-to-ENet QA.
+
+Added opt-in loopback HTTPS cache misses with separate Comfort client TLS, allowlisted keys and bounded positive and negative slots.

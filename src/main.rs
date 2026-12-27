@@ -2,6 +2,7 @@ mod admission;
 mod auth;
 mod cache;
 mod config;
+mod origin;
 
 use comfort_security::tls::{AcmeChallengeStore, TlsCertManager};
 use http_body_util::{BodyExt, Full, Limited};
@@ -116,7 +117,7 @@ async fn route(
     }
     if request.method() == Method::GET {
         if let Some(key) = request.uri().path().strip_prefix("/cache/") {
-            return Ok(cache.get(key, request.headers()));
+            return Ok(cache.get(key, request.headers()).await);
         }
     }
     if request.uri().path().starts_with("/player/")
@@ -324,7 +325,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .nth(1)
         .ok_or("usage: nemo CONFIG.json")?;
     let cfg = config::Config::load(Path::new(&path))?;
-    let cache = Arc::new(cache::Cache::load(&cfg.cache)?);
+    let cache = Arc::new(cache::Cache::load(&cfg.cache, cfg.cache_origin.as_ref())?);
     let cfg = Arc::new(cfg);
     let (mut acceptor, expiry) = load_tls(&cfg)?;
     let gate = Arc::new(admission::Admission::new());

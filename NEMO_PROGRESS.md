@@ -56,3 +56,5 @@ stock-client WebView behavior with a trusted QA identity and confirm protocol.
    ENet map and spawn. Cross-browser token, wrong Origin and wrong Host denied.
    Kelp tools/listener_qa.py separately passed concurrent movement and restart.
    Installed application metadata reads 5.63. No official client was exercised.
+
+6. dev/browser-boundary → dev/cache-origin. Local HTTPS origin QA passed positive and negative hits, query and header isolation, redirect rejection, timeout and subsequent recovery.

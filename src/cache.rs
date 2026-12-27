@@ -9,14 +9,29 @@ use std::{
 };
 
 const TOTAL: usize = 16 * 1024 * 1024;
-const FILE: usize = 4 * 1024 * 1024;
+pub(crate) const FILE: usize = 4 * 1024 * 1024;
 
-struct Asset {
+#[derive(Clone)]
+pub(crate) struct Asset {
     body: Bytes,
     tag: header::HeaderValue,
 }
 
-pub struct Cache(BTreeMap<String, Asset>);
+pub struct Cache(BTreeMap<String, Asset>, Option<crate::origin::Origin>);
+
+impl Asset {
+    pub(crate) fn new(body: Bytes) -> Self {
+        use std::fmt::Write;
+        let mut digest = String::with_capacity(64);
+        for byte in Sha256::digest(&body) {
+            write!(digest, "{byte:02x}").unwrap();
+        }
+        Self {
+            body,
+            tag: format!(r#""{digest}""#).parse().unwrap(),
+        }
+    }
+}
 
 fn valid(key: &str) -> bool {
     key.len() <= 256
@@ -51,7 +66,10 @@ fn resolve(key: &str) -> Option<String> {
 }
 
 impl Cache {
-    pub fn load(paths: &BTreeMap<String, PathBuf>) -> io::Result<Self> {
+    pub fn load(
+        paths: &BTreeMap<String, PathBuf>,
+        origin: Option<&crate::config::Origin>,
+    ) -> io::Result<Self> {
         let mut assets = BTreeMap::new();
         let mut remaining = TOTAL;
         for (key, path) in paths {
@@ -73,25 +91,41 @@ impl Cache {
                 ));
             }
             remaining -= data.len();
-            use std::fmt::Write;
-            let mut digest = String::with_capacity(64);
-            for byte in Sha256::digest(&data) {
-                write!(digest, "{byte:02x}").unwrap();
-            }
-            let tag = format!(r#""{digest}""#).parse().unwrap();
-            assets.insert(
-                key.clone(),
-                Asset {
-                    body: data.into(),
-                    tag,
-                },
-            );
+            assets.insert(key.clone(), Asset::new(data.into()));
         }
-        Ok(Self(assets))
+        if let Some(cfg) = origin {
+            let mut seen = std::collections::BTreeSet::new();
+            for key in &cfg.keys {
+                if !valid(key)
+                    || key.starts_with("gtps-v26-")
+                    || assets.contains_key(key)
+                    || !seen.insert(key)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid or conflicting origin key",
+                    ));
+                }
+            }
+        }
+        Ok(Self(
+            assets,
+            origin.map(crate::origin::Origin::new).transpose()?,
+        ))
     }
 
-    pub fn get(&self, key: &str, headers: &hyper::HeaderMap) -> Response<Full<Bytes>> {
-        let Some(asset) = resolve(key).and_then(|key| self.0.get(&key)) else {
+    pub async fn get(&self, key: &str, headers: &hyper::HeaderMap) -> Response<Full<Bytes>> {
+        let Some(key) = resolve(key) else {
+            return reply(StatusCode::NOT_FOUND, Bytes::new());
+        };
+        let asset = if let Some(local) = self.0.get(&key) {
+            local.clone()
+        } else if let Some(origin) = &self.1 {
+            match origin.get(&key).await {
+                Ok(asset) => asset,
+                Err(status) => return reply(status, Bytes::new()),
+            }
+        } else {
             return reply(StatusCode::NOT_FOUND, Bytes::new());
         };
         let matched = headers

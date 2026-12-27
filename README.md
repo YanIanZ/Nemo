@@ -95,7 +95,7 @@ aliases `/cache/gtps-v26-123/items.dat` and `/cache/gtps-v26-123/game/items.dat`
 List only intentionally distributable files in trusted directories. Keys use
 ASCII letters, digits, hyphen, underscore, dot and slash without hidden or
 empty components. Files are limited to 4 MiB each and 16 MiB combined.
-Changes require restart. GET supports If-None-Match. Misses return 404 locally.
+Changes require restart. GET supports If-None-Match. Unlisted misses return 404 locally.
 
 ### Browser and protocol QA
 
@@ -107,3 +107,25 @@ independent world client over stdin. This does not change system trust.
 The Rust dashboard requires cookies. Keep the secure host-only form cookie
 with its matching hidden field. Use the advertised login authority for player
 routes. A supplied credential POST Origin must match that HTTPS authority.
+
+### Optional QA HTTPS origin
+
+With no origin, every manifest miss stays local. To fetch selected misses,
+configure a separate trusted loopback service with a localhost certificate.
+
+```json
+"cache_origin": {
+  "address": "127.0.0.1:9443",
+  "ca": "/qa/origin-ca.pem",
+  "keys": ["tiles/example.bin"]
+}
+```
+
+Use at most four distinct keys outside the local manifest. Hyper sends a new
+GET to /cache/KEY with localhost SNI and Host. Comfort verifies the certificate
+with its standard roots plus the configured CA. Use explicit Content-Length
+or chunked framing and no content encoding. No redirects, query strings,
+client cookies or authorization forwarding. Two simultaneous fetches maximum,
+one per key. Busy returns 503, timeout 504 after two seconds and invalid
+responses 502. Each slot holds at most 4 MiB of content for 60 seconds or a
+404 for five seconds. Run `python3 -B tests/origin_qa.py`.

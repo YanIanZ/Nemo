@@ -13,7 +13,7 @@ and rust/src/http/{aio,app,stages}.rs. Scope is behavior only.
 | Protect | Shield before TLS and HTTP body, IP, subnet, global and login budgets. No signature rules, proxy trust or ban feeds. |
 | Identity Shield | No shared sanctions, challenge, escalation or CLI. Needs explicit Kelp ownership and false-positive tests. |
 | Request hygiene | 8 KiB HTTP buffer, 4 KiB POST, time limits. Legacy method policy differs. |
-| CDN | Manifest GET, numeric v26 aliases, item hash mapping and ETag revalidation implemented. No upstream, negative TTL, ranges or live sync. |
+| CDN | Manifest GET, numeric v26 aliases, item hash mapping and ETag revalidation implemented. Loopback HTTPS misses and negative TTL tested. No external origin, ranges or live sync. |
 | Landing | Index, status, downloads, platform hosts aliases and raw hosts pending. |
 | DNS | Narrow and full DoH disabled. Resolver policy required before forwarding. |
 | Operations | JSON config and signals. No legacy env/config.txt precedence, proxy chain, firewall or capture download. |

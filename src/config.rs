@@ -20,6 +20,7 @@ pub struct Config {
     pub game: SocketAddr,
     pub login_host: String,
     pub control_socket: Option<PathBuf>,
+    pub cache_origin: Option<Origin>,
     #[serde(default)]
     pub trace_auth: bool,
     #[serde(default)]
@@ -68,4 +69,12 @@ impl Config {
         }
         Ok(config)
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    pub address: SocketAddr,
+    pub ca: PathBuf,
+    pub keys: Vec<String>,
 }
