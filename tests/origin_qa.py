@@ -1,5 +1,6 @@
 """Exercise a disposable HTTPS origin without external requests."""
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -29,6 +30,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/cache/slow":
             time.sleep(3)
             return
+        if self.path == "/cache/test":
+            time.sleep(0.25)
         status = {"/cache/test": 200, "/cache/miss": 404, "/cache/go": 302}[self.path]
         self.send_response(status)
         self.send_header("Content-Length", "9")
@@ -61,6 +64,18 @@ def run(root, binary):
             port = int(edge["listen"].split(":")[1])
             conn = HTTPSConnection("localhost", port, timeout=5,
                                    context=ssl.create_default_context(cafile=cert))
+            def cold_read(_):
+                client = HTTPSConnection("localhost", port, timeout=5,
+                                         context=ssl.create_default_context(cafile=cert))
+                try:
+                    client.request("GET", "/cache/test")
+                    response = client.getresponse()
+                    assert response.status == 200 and response.read() == b"synthetic"
+                finally:
+                    client.close()
+
+            with ThreadPoolExecutor(4) as pool:
+                list(pool.map(cold_read, range(4)))
             for name, expected in [("test?secret=fixture", 200), ("gtps-v26-42/test", 200),
                                    ("miss", 404), ("miss", 404), ("unlisted", 404),
                                    ("go", 502), ("slow", 504), ("test", 200)]:

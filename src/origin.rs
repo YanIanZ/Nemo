@@ -27,6 +27,7 @@ pub struct Origin {
     tls: TlsConnector,
     slots: BTreeMap<String, Slot>,
     permits: Semaphore,
+    callers: Semaphore,
 }
 
 impl Origin {
@@ -54,15 +55,18 @@ impl Origin {
                 .map(|key| (key.clone(), Mutex::new(None)))
                 .collect(),
             permits: Semaphore::new(2),
+            callers: Semaphore::new(16),
         })
     }
 
     pub async fn get(&self, key: &str) -> Result<Asset, StatusCode> {
-        let mut slot = self
-            .slots
-            .get(key)
-            .ok_or(StatusCode::NOT_FOUND)?
-            .try_lock()
+        let entry = self.slots.get(key).ok_or(StatusCode::NOT_FOUND)?;
+        let _caller = self
+            .callers
+            .try_acquire()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let mut slot = timeout(Duration::from_secs(2), entry.lock())
+            .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         if let Some((until, value)) = &*slot {
             if *until > Instant::now() {
