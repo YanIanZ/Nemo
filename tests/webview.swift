@@ -7,13 +7,19 @@ final class Probe: NSObject, WKNavigationDelegate {
     let url: URL
     let leaf: Data
     let view: WKWebView
-    var phase = 0
+    let menuOnly = CommandLine.arguments.count == 7
+    var phase = CommandLine.arguments.last == "resume" ? 2 : 0
 
     init(url: URL, leaf: Data) {
         self.url = url
         self.leaf = leaf
         let config = WKWebViewConfiguration()
-        config.websiteDataStore = .nonPersistent()
+        if menuOnly {
+            guard #available(macOS 14.0, *) else { exit(9) }
+            config.websiteDataStore = WKWebsiteDataStore(forIdentifier: UUID(uuidString: CommandLine.arguments[5])!)
+        } else {
+            config.websiteDataStore = .nonPersistent()
+        }
         view = WKWebView(frame: NSRect(x: 0, y: 0, width: 360, height: 520), configuration: config)
         super.init()
         view.navigationDelegate = self
@@ -43,7 +49,7 @@ final class Probe: NSObject, WKNavigationDelegate {
                 phase = 1
                 view.evaluateJavaScript("""
                 const form = document.querySelector('form');
-                form.elements.growId.value = 'Qa' + crypto.randomUUID().replaceAll('-', '').slice(0,12);
+                form.elements.growId.value = \(menuOnly) ? 'MenuQaTester' : 'Qa' + crypto.randomUUID().replaceAll('-', '').slice(0,12);
                 form.elements.password.value = crypto.randomUUID();
                 form.requestSubmit(form.querySelector('[value="reg"]'));
                 """) { _, error in if error != nil { exit(3) } }
@@ -58,10 +64,10 @@ final class Probe: NSObject, WKNavigationDelegate {
         })()
         """) { value, _ in
             guard let token = value as? String, (1...128).contains(token.utf8.count) else { exit(5) }
-            // Secrets stay off argv, disk and test output.
+            // The admission ticket travels only through stdin.
             let client = Process()
             client.executableURL = URL(fileURLWithPath: CommandLine.arguments[3])
-            client.arguments = [CommandLine.arguments[4], "world"]
+            client.arguments = [CommandLine.arguments[4], self.menuOnly ? "logon" : "world"]
             let pipe = Pipe()
             client.standardInput = pipe
             do { try client.run() } catch { exit(7) }
@@ -69,7 +75,10 @@ final class Probe: NSObject, WKNavigationDelegate {
             pipe.fileHandleForWriting.closeFile()
             client.waitUntilExit()
             guard client.terminationStatus == 0 else { exit(8) }
-            if self.phase == 1 {
+            if self.menuOnly {
+                print(self.phase == 1 ? "Verified GrowID at first menu" : "Verified GrowID at menu after WebKit restart")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(0) }
+            } else if self.phase == 1 {
                 self.phase = 2
                 self.start()
             } else {
@@ -82,6 +91,22 @@ final class Probe: NSObject, WKNavigationDelegate {
 
 let app = NSApplication.shared
 app.setActivationPolicy(.prohibited)
+if CommandLine.arguments.count == 7 && CommandLine.arguments[6] == "cleanup" {
+    guard #available(macOS 14.0, *) else { exit(9) }
+    // Initialize WebKit in the removal process without opening the saved store.
+    let temporaryConfig = WKWebViewConfiguration()
+    temporaryConfig.websiteDataStore = .nonPersistent()
+    let disposableView = WKWebView(frame: .zero, configuration: temporaryConfig)
+    DispatchQueue.main.async {
+        _ = disposableView.url
+        WKWebsiteDataStore.remove(forIdentifier: UUID(uuidString: CommandLine.arguments[5])!) { error in
+            if let error { print(error.localizedDescription); exit(10) }
+            print("QA store removed")
+            DispatchQueue.main.async { exit(0) }
+        }
+    }
+    app.run()
+}
 let target = URL(string: CommandLine.arguments[1])!
 precondition(target.scheme == "https" && target.host == "localhost" && target.port != nil)
 let probe = Probe(url: target.appendingPathComponent("player/login/dashboard"),

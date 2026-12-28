@@ -66,3 +66,26 @@ With trace_auth enabled, native_fields is true only when the dashboard
 body contains both nonempty native fields in raw lines or a form key.
 False means no matching pair in those shapes. Null means unclassified.
 This signal cannot establish whether the values are valid or persistent.
+
+## Menu and handoff regression
+
+Build both debug binaries and the matching Kelp ENet tools. From Nemo on
+macOS 14 or later run
+
+    python3 -B tests/kelp_qa.py ../Kelp/target --protocol 230 --handoff --webkit-restart --observers
+
+The first WebKit process registers a synthetic account and stops at the
+menu. A second process reuses its isolated data store and checks the same
+GrowID at the menu. Cleanup removes the store. Omit --webkit-restart on Linux.
+Run again without --handoff to exercise direct admission.
+
+The optional redirect requires a matching Kelp build. GTYD PacketHandler.h
+uses zero for the numeric token. This experiment sends a positive single-use
+token and a temporary user alias, then reconnects to the same loopback port.
+Only the synthetic three-field reconnect envelope is tested. The password
+field stays empty. WebKit resume relies on a browser cookie. The consumed
+pair cannot authenticate a subsequent launch.
+
+Stock 5.63 acceptance is still open. In a disposable profile check the
+“Logged in as” panel after reaching world selection without joining, then
+after a cold start. Record only whether the panel and expected name appear.

@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import uuid
 
 
 @contextmanager
@@ -34,6 +35,8 @@ def service(argv, env):
 
 def run(tmp, args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("KELP_")}
+    if args.handoff:
+        env["KELP_QA_HANDOFF"] = "1"
     env["KELP_QA_PROTOCOL"] = args.protocol
     catalog = tmp / "items.dat"
     catalog.write_bytes(bytes(6))
@@ -44,7 +47,7 @@ def run(tmp, args):
                     "-addext", "subjectAltName=DNS:localhost", "-keyout", key,
                     "-out", cert], check=True, stderr=subprocess.PIPE)
     key.chmod(0o600)
-    if args.webkit:
+    if args.webkit or args.webkit_restart:
         subprocess.run(["swiftc", "-swift-version", "6", Path(__file__).with_name("webview.swift"),
                         "-o", tmp / "probe"], check=True)
         subprocess.run(["openssl", "x509", "-in", cert, "-outform", "DER",
@@ -62,10 +65,21 @@ def run(tmp, args):
             control_socket=str(accounts / "control.sock"))))
         with service([args.nemo, config], env) as edge:
             url = "https://localhost:" + edge["listen"].split(":")[-1]
-            if args.webkit:
-                subprocess.run([tmp / "probe", url, tmp / "leaf.der",
-                                (transport / "enet_client").resolve(), port],
-                               check=True, env=env, timeout=60)
+            if args.webkit or args.webkit_restart:
+                probe = [tmp / "probe", url, tmp / "leaf.der",
+                         (transport / "enet_client").resolve(), port]
+                if args.webkit:
+                    subprocess.run(probe, check=True, env=env, timeout=60)
+                if args.webkit_restart:
+                    profile = str(uuid.uuid4())
+                    menu_env = dict(env, KELP_QA_EXPECT_NAME="menuqatester")
+                    try:
+                        for phase in ("register", "resume"):
+                            subprocess.run([*probe, profile, phase], check=True,
+                                           env=menu_env, timeout=60)
+                    finally:
+                        subprocess.run([*probe, profile, "cleanup"], check=True,
+                                       env=menu_env, timeout=15)
             subprocess.run([sys.executable, "-B", Path(__file__).with_name("kelp_login.py"),
                             url, cert, transport / "enet_client", port, "--saved-world",
                             *(["--observers"] if args.observers else [])],
@@ -77,7 +91,10 @@ if __name__ == "__main__":
     parser.add_argument("target", type=Path)
     parser.add_argument("--trace-auth", action="store_true")
     parser.add_argument("--observers", action="store_true")
+    parser.add_argument("--handoff", action="store_true", help="require one loopback ENet redirect before menu")
     parser.add_argument("--webkit", action="store_true")
+    parser.add_argument("--webkit-restart", action="store_true",
+                        help="macOS 14+ menu-only login across two WebKit processes")
     parser.add_argument("--protocol", choices=["228", "230"], default="228")
     parser.add_argument("--nemo", type=Path, default=Path("target/debug/nemo"))
     with tempfile.TemporaryDirectory(dir="/tmp") as directory:
