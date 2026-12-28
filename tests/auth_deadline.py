@@ -41,7 +41,7 @@ def run(binary, root):
                 with ThreadPoolExecutor(1) as pool:
                     pending = pool.submit(refresh)
                     with sock.accept()[0] as stalled:
-                        assert stalled.recv(3, socket.MSG_WAITALL)[0] == 4
+                        assert stalled.recv(3, socket.MSG_WAITALL) == bytes([255, 1, 4])
                         assert refresh() == 503
                         # A slow upload must not inherit the longer control budget.
                         slow = HTTPSConnection("localhost", port, context=context, timeout=8)
@@ -54,7 +54,9 @@ def run(binary, root):
                         assert pending.result(timeout=10) == 504
                     recovered = pool.submit(refresh)
                     with sock.accept()[0] as peer:
-                        head = peer.recv(3, socket.MSG_WAITALL)
+                        head = peer.recv(5, socket.MSG_WAITALL)
+                        assert head[:2] == bytes([255, 1])
+                        head = head[2:]
                         peer.recv(head[2], socket.MSG_WAITALL)
                         peer.sendall(b"\x00")
                         assert recovered.result(timeout=3) == 200
@@ -75,7 +77,9 @@ def run(binary, root):
                     job = pool.submit(registration)
                     for op, reply in [(1, bytes([1])), (3, bytes([4]) + b"game" + bytes([7]) + b"browser")]:
                         with sock.accept()[0] as peer:
-                            head = peer.recv(3, socket.MSG_WAITALL)
+                            head = peer.recv(5, socket.MSG_WAITALL)
+                            assert head[:2] == bytes([255, 1])
+                            head = head[2:]
                             assert head[0] == op
                             peer.recv(head[1] + head[2], socket.MSG_WAITALL)
                             time.sleep(2.7)

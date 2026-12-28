@@ -117,7 +117,9 @@ fn is_auth_post(request: &Request<Incoming>) -> bool {
     request.method() == Method::POST
         && matches!(
             request.uri().path(),
-            "/player/growid/login/validate" | "/player/growid/validate/checktoken"
+            "/player/growid/login/validate"
+                | "/player/growid/validate/checktoken"
+                | "/player/logout"
         )
 }
 
@@ -165,6 +167,7 @@ async fn route(
     {
         return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
     }
+    let has_origin = request.headers().contains_key(header::ORIGIN);
     let form_cookie = auth::form_cookie(request.headers()).map(str::to_owned);
     let discovery_reply = (request.method() == Method::POST
         && request.uri().path() == "/growtopia/server_data.php")
@@ -202,6 +205,9 @@ async fn route(
         Bytes::new()
     };
     if let Some(trace) = trace {
+        if method == Method::POST && trace.endpoint == "dashboard" {
+            trace.native_fields = Some(auth::native_field_pair(&body));
+        }
         if method == Method::POST && matches!(trace.endpoint, "checktoken" | "refresh") {
             trace.refresh_shape = Some(auth::refresh_shape(&body));
         }
@@ -216,6 +222,24 @@ async fn route(
                 .headers_mut()
                 .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
             response
+        }
+        (&Method::POST, "/player/logout") => {
+            use subtle::ConstantTimeEq;
+            let (Some(gateway), Some(saved), Some(form)) = (gateway, saved, form_cookie) else {
+                return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
+            };
+            if !has_origin
+                || !content_type_ok
+                || !bool::from(body.as_ref().ct_eq(format!("_token={form}").as_bytes()))
+            {
+                return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
+            }
+            let status = gateway
+                .logout(&saved)
+                .await
+                .err()
+                .unwrap_or(StatusCode::NO_CONTENT);
+            clear_saved_session(reply(status, Bytes::new()))
         }
         (&Method::GET | &Method::POST, "/player/login/dashboard") => match gateway {
             Some(gateway) => gateway.dashboard(saved.is_some(), form_cookie.as_deref()),
@@ -286,6 +310,7 @@ struct AuthTrace {
     endpoint: &'static str,
     method: &'static str,
     has_cookie: bool,
+    native_fields: Option<bool>,
     refresh_shape: Option<&'static str>,
 }
 
@@ -293,6 +318,7 @@ impl AuthTrace {
     fn reserve(request: &Request<Incoming>, budget: &AtomicUsize) -> Option<Self> {
         let endpoint = match request.uri().path() {
             "/player/login/dashboard" => "dashboard",
+            "/player/logout" => "logout",
             "/player/growid/login/validate" => "login",
             "/player/growid/checktoken" => "checktoken",
             "/player/growid/validate/checktoken" => "refresh",
@@ -309,6 +335,7 @@ impl AuthTrace {
         Some(Self {
             endpoint,
             method,
+            native_fields: None,
             refresh_shape: None,
             has_cookie: auth::saved_session(request.headers()).is_some(),
         })
@@ -321,6 +348,7 @@ impl AuthTrace {
                 "event":"qa_auth", "endpoint":self.endpoint, "method":self.method,
                 "status":response.status().as_u16(), "elapsed_ms":elapsed.as_millis(),
                 "has_session_cookie":self.has_cookie, "refresh_shape":self.refresh_shape,
+                "native_fields":self.native_fields,
                 "issued_session_cookie":issued_session(response.headers()),
             })
         );

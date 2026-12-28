@@ -57,6 +57,31 @@ fn cookie<'a>(headers: &'a hyper::HeaderMap, prefix: &str) -> Option<&'a str> {
     tokens.next().is_none().then_some(token)
 }
 
+// Classify raw dashboard lines or a URL-encoded form key. No values escape.
+pub fn native_field_pair(body: &[u8]) -> bool {
+    fn pair(text: &str) -> bool {
+        let (mut name, mut secret) = (false, false);
+        for line in text.trim_end_matches('\0').lines() {
+            if let Some((key, value)) = line.split_once('|') {
+                name |= key.eq_ignore_ascii_case("tankIDName") && !value.is_empty();
+                secret |= key.eq_ignore_ascii_case("tankIDPass") && !value.is_empty();
+            }
+        }
+        name && secret
+    }
+    std::str::from_utf8(body).is_ok_and(pair)
+        || form_urlencoded::parse(body).any(|(key, _)| pair(&key))
+}
+
+#[test]
+fn dashboard_field_presence_only() {
+    assert!(native_field_pair(b"tankIDName|fixture\ntankIDPass|dummy\0"));
+    assert!(native_field_pair(
+        b"tankIDName%7Cfixture%0AtankIDPass%7Cdummy="
+    ));
+    assert!(!native_field_pair(b"tankIDName|fixture\ntankIDPass|\0"));
+}
+
 // Diagnostic only. Never use client-supplied fields as proof of identity.
 pub fn refresh_shape(body: &[u8]) -> &'static str {
     fn pair(body: &[u8]) -> bool {
@@ -241,6 +266,14 @@ impl Gateway {
         self.operation(4, &[], token.as_bytes()).await
     }
 
+    pub async fn logout(&self, token: &str) -> Result<(), StatusCode> {
+        let _permit = self
+            .worker
+            .try_acquire()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        self.operation(5, &[], token.as_bytes()).await.map(|_| ())
+    }
+
     async fn operation(
         &self,
         op: u8,
@@ -263,7 +296,7 @@ impl Gateway {
     ) -> io::Result<Option<LoginResult>> {
         let mut stream = UnixStream::connect(&self.socket).await?;
         stream
-            .write_all(&[op, name.len() as u8, password.len() as u8])
+            .write_all(&[0xff, 1, op, name.len() as u8, password.len() as u8])
             .await?;
         stream.write_all(name).await?;
         stream.write_all(password).await?;
@@ -271,11 +304,11 @@ impl Gateway {
         if length == 0 {
             return Ok(None);
         }
-        if op == 1 {
+        if matches!(op, 1 | 5) {
             if length != 1 {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "invalid registration acknowledgement",
+                    "invalid control acknowledgement",
                 ));
             }
             return Ok(Some(LoginResult {
@@ -361,8 +394,9 @@ mod tests {
         ] {
             let peer = async {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = [0; 6];
+                let mut request = [0; 8];
                 stream.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request[..5], &[0xff, 1, op, 0, 3]);
                 stream.write_all(reply).await.unwrap();
             };
             let (result, ()) = tokio::join!(gateway.control(op, b"", b"old"), peer);

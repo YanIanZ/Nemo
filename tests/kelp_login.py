@@ -128,6 +128,25 @@ def main():
             redeem(json.load(response)["token"].encode())
     else:
         redeem(submit("log", password, token))
+    if args.saved_world:
+        current, = [c for c in cookies if c.name == "__Host-nemo_session"]
+        logout = endpoint + "/player/logout"
+        proof = urlencode(dict(_token=token)).encode()
+        for headers, body in [({}, proof), ({"Origin": endpoint}, b"_token=wrong")]:
+            try:
+                http.open(Request(logout, body, headers), timeout=8)
+            except HTTPError as error:
+                assert error.code == 403
+            else:
+                raise RuntimeError("unprotected logout")
+        with http.open(Request(logout, proof, {"Origin": endpoint}), timeout=18) as response:
+            assert response.status == 204
+        assert not any(c.name == current.name for c in cookies)
+        replay = Request(endpoint + "/player/growid/validate/checktoken", b"",
+                         {"Cookie": f"{current.name}={current.value}"})
+        with without_jar.open(replay, timeout=18) as response:
+            assert json.load(response)["status"] == "error"
+        print("Protected v1 logout and revoked session rejection passed")
     if args.observers:
         # Separate fresh accounts. Neither ticket is sent to the other client.
         tickets = []
