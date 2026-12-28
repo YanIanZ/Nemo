@@ -23,3 +23,8 @@ HTTP/1 headers, body reads and ordinary handlers have five-second deadlines.
 Credential and refresh handlers allow 11 seconds per Kelp operation. A
 registration can require two operations, so the outer budget and graceful
 drain ceiling are 28 seconds. SIGTERM also initiates shutdown on Unix.
+
+Nemo associates optional device claims with a short-lived form cookie tag.
+After form validation and before Kelp control calls, it charges separate
+network and client budgets. Saved-session checks use the form cookie when
+available. Kelp receives no new fields and remains the session authority.

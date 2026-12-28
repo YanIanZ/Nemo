@@ -137,6 +137,7 @@ fn refresh_shapes_are_fixed_labels() {
 }
 
 pub struct Gateway {
+    devices: crate::device::Guard,
     socket: PathBuf,
     worker: tokio::sync::Semaphore,
     authority: String,
@@ -147,6 +148,7 @@ impl Gateway {
         Self {
             socket,
             worker: tokio::sync::Semaphore::new(1),
+            devices: crate::device::Guard::new(),
             authority,
         }
     }
@@ -172,6 +174,7 @@ impl Gateway {
         &self,
         saved: bool,
         cookie: Option<&str>,
+        body: &[u8],
     ) -> hyper::Response<http_body_util::Full<hyper::body::Bytes>> {
         let token = cookie.map(str::to_owned).unwrap_or_else(|| {
             rand::rngs::OsRng
@@ -188,6 +191,7 @@ impl Gateway {
         } else {
             ""
         };
+        self.devices.dashboard(&token, body);
         let page = include_str!("dashboard.html")
             .replace("{{SAVED_FORM}}", resume)
             .replace("{{FORM_TOKEN}}", &token);
@@ -206,6 +210,7 @@ impl Gateway {
         body: &[u8],
         saved: Option<&str>,
         cookie: Option<&str>,
+        ip: std::net::IpAddr,
     ) -> Result<LoginResult, StatusCode> {
         let mut form = std::collections::BTreeMap::new();
         for (key, value) in form_urlencoded::parse(body) {
@@ -224,6 +229,7 @@ impl Gateway {
             return Err(StatusCode::FORBIDDEN);
         }
         if form.get("type").is_some_and(|value| value == "resume") {
+            self.devices.check(ip, token, false)?;
             return self.resume(saved).await;
         }
         let name = form
@@ -245,6 +251,7 @@ impl Gateway {
         if !matches!(action, Some("reg" | "log")) {
             return Err(StatusCode::BAD_REQUEST);
         }
+        self.devices.check(ip, token, action == Some("reg"))?;
         let _permit = self
             .worker
             .try_acquire()
@@ -255,7 +262,21 @@ impl Gateway {
         self.operation(3, name, password).await
     }
 
-    pub async fn resume(&self, token: Option<&str>) -> Result<LoginResult, StatusCode> {
+    pub async fn refresh(
+        &self,
+        ip: std::net::IpAddr,
+        form: Option<&str>,
+        body: &[u8],
+        saved: Option<&str>,
+    ) -> Result<LoginResult, StatusCode> {
+        // Native HTTP stacks may have a different cookie jar from the dashboard.
+        let key = form.or(saved).ok_or(StatusCode::UNAUTHORIZED)?;
+        self.devices.dashboard(key, body);
+        self.devices.check(ip, key, false)?;
+        self.resume(saved).await
+    }
+
+    async fn resume(&self, token: Option<&str>) -> Result<LoginResult, StatusCode> {
         let token = token
             .filter(|value| cookie_safe(value))
             .ok_or(StatusCode::UNAUTHORIZED)?;

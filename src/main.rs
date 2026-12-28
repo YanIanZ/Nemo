@@ -2,6 +2,7 @@ mod admission;
 mod auth;
 mod cache;
 mod config;
+mod device;
 mod discovery;
 mod origin;
 
@@ -242,13 +243,13 @@ async fn route(
             clear_saved_session(reply(status, Bytes::new()))
         }
         (&Method::GET | &Method::POST, "/player/login/dashboard") => match gateway {
-            Some(gateway) => gateway.dashboard(saved.is_some(), form_cookie.as_deref()),
+            Some(gateway) => gateway.dashboard(saved.is_some(), form_cookie.as_deref(), &body),
             None => html(StatusCode::SERVICE_UNAVAILABLE, "Login unavailable."),
         },
         (&Method::POST, "/player/growid/login/validate") => match gateway {
             Some(gateway) if content_type_ok => {
                 match gateway
-                    .login(&body, saved.as_deref(), form_cookie.as_deref())
+                    .login(&body, saved.as_deref(), form_cookie.as_deref(), ip)
                     .await
                 {
                     Ok(result) => authenticated(result),
@@ -256,7 +257,14 @@ async fn route(
                         if form_urlencoded::parse(&body)
                             .any(|(key, value)| key == "type" && value == "resume") =>
                     {
-                        clear_saved_session(gateway.dashboard(false, form_cookie.as_deref()))
+                        clear_saved_session(gateway.dashboard(false, form_cookie.as_deref(), &[]))
+                    }
+                    Err(StatusCode::TOO_MANY_REQUESTS) => {
+                        gate.metrics.inc_http_rejected();
+                        html(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "Too many attempts. Please try again later.",
+                        )
                     }
                     Err(status) => {
                         html(status, r#"{"status":"error","message":"Login rejected."}"#)
@@ -282,7 +290,10 @@ async fn route(
             r#"{"status":"error","message":"Sign in again."}"#,
         ),
         (&Method::POST, "/player/growid/validate/checktoken") => match gateway {
-            Some(gateway) if saved.is_some() => match gateway.resume(saved.as_deref()).await {
+            Some(gateway) if saved.is_some() => match gateway
+                .refresh(ip, form_cookie.as_deref(), &body, saved.as_deref())
+                .await
+            {
                 Ok(result) => authenticated(result),
                 Err(StatusCode::UNAUTHORIZED) => clear_saved_session(html(
                     StatusCode::OK,

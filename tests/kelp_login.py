@@ -8,6 +8,7 @@ import secrets
 import select
 import ssl
 import subprocess
+import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPSHandler, HTTPCookieProcessor, ProxyHandler, Request, build_opener
@@ -34,7 +35,10 @@ def main():
         discovery = dict(line.split("|", 1) for line in records[:-1])
         assert discovery["server"] == "127.0.0.1" and discovery["port"] == args.udp_port
         assert discovery["loginurl"] == urlsplit(endpoint).netloc
-    with http.open(endpoint + "/player/login/dashboard", timeout=8) as response:
+    device = secrets.token_hex(16)
+    hardware = secrets.token_hex(16)
+    dashboard = endpoint + "/player/login/dashboard"
+    with http.open(dashboard, f"device_id|{device}\nhwid|{hardware}".encode(), timeout=8) as response:
         page = response.read()
     match = re.search(rb'name="_token" value="([a-zA-Z0-9]+)"', page)
     if not match:
@@ -170,6 +174,25 @@ def main():
                 if first.poll() is None:
                     first.kill()
         print("KELP and START mutual spawn, movement and removal passed")
+        # Let the short Comfort Shield burst refill before checking the longer limit.
+        time.sleep(1)
+        # A new form and a forged forwarding header cannot reset either device counter.
+        for key, value in (("device_id", device), ("hwid", hardware)):
+            fresh = build_opener(ProxyHandler({}), HTTPSHandler(context=context),
+                                 HTTPCookieProcessor(CookieJar()))
+            with fresh.open(dashboard, urlencode({key: value.upper()}).encode(), timeout=8) as response:
+                csrf = re.search(rb'name="_token" value="([a-zA-Z0-9]+)"', response.read())[1].decode()
+            fields = dict(type="reg", growId="Qa" + secrets.token_hex(6),
+                          password=secrets.token_urlsafe(24), _token=csrf)
+            request = Request(endpoint + "/player/growid/login/validate", urlencode(fields).encode(),
+                              {"X-Forwarded-For": "192.0.2.77"})
+            try:
+                fresh.open(request, timeout=12)
+            except HTTPError as error:
+                assert error.code == 429 and b"Too many attempts" in error.read()
+            else:
+                raise AssertionError("device registration budget bypassed")
+        print("Device ID and HWID registration limits across new forms passed")
     print("HTTPS registration, login, credential rejection, and ENet ticket replay regression passed")
 
 

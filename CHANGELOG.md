@@ -41,3 +41,7 @@ Added optional paired ENet regression for the KELP and START join paths.
 
 Separated the five-second HTTP body deadline from Kelp control deadlines.
 Added bounded status and latency tracing for early exits and timeouts.
+
+Added temporary network, form and optional device registration and login
+limits. Extended loopback tests with independent device_id and hwid checks
+using new cookie jars and an untrusted forwarding header.

@@ -21,3 +21,32 @@ One authentication transaction can hold the Kelp permit at a time. Each
 socket operation is bounded to 11 seconds. A timeout releases the permit
 and returns 504. A client body timeout returns 408. Registration is never
 retried automatically. Check account state before retrying a failed sign-up.
+
+## Temporary device and network budgets
+
+Comfort Shield still runs first. The gateway uses the resolved IP from the
+trusted proxy policy. Its longer windows group IPv4 by address and IPv6
+by /64. IPv4-mapped addresses share their IPv4 budget.
+
+| Valid submissions | Per network | Per form or reported identifier within that network |
+|---|---:|---:|
+| Registration, 10 minutes | 12 | 3 |
+| Login and saved-session checks, 60 seconds | 60 | 12 |
+
+Windows start at the first attempt, including successes. A valid request
+may still be rejected by the shorter Shield budget. A new form does not
+reset counters for matching device claims. Logout stays available under
+the existing Shield rules. No device field is required for login.
+
+The dashboard accepts optional device_id, deviceId and hwid claims from
+raw lines, URL-encoded fields or clientData lines. The first four distinct
+valid claims are considered. They can be absent, fabricated, shared or
+changed. Never authorize, recover an account or permanently ban someone
+based on these values. A network change starts separate counters.
+
+The guard stores HMAC-SHA256 tags under a random process key. It does not
+log identifiers or write them to the account database. Form associations
+expire after ten minutes. Both tables have a 4096-entry cap. Sweeping is
+lazy on activity. At capacity, new associations are skipped and requests
+requiring new counters return 503. Process restart clears all state.
+Review shared-network limits and client disclosure before public rollout.
