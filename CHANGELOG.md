@@ -45,3 +45,7 @@ Added bounded status and latency tracing for early exits and timeouts.
 Added temporary network, form and optional device registration and login
 limits. Extended loopback tests with independent device_id and hwid checks
 using new cookie jars and an untrusted forwarding header.
+
+## Internal Comfort QA
+
+Pinned Comfort security/1.4-internal at c63b015. Package metadata still reports 1.2.0-rc.1.

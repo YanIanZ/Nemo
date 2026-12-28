@@ -1,6 +1,7 @@
 """Run saved-world regression with local QA binaries and disposable state."""
 import argparse
 from contextlib import contextmanager
+from http.client import HTTPSConnection
 import json
 import os
 from pathlib import Path
@@ -118,6 +119,26 @@ def run(tmp, args):
                             url, cert, transport / "enet_client", port, "--saved-world",
                             *(["--observers"] if args.observers else [])],
                            check=True, env=env, timeout=120)
+        # Only this disposable listener treats loopback as its trusted ingress.
+        proxy = json.loads(config.read_text())
+        proxy["trusted_proxies"] = ["127.0.0.1"]
+        config.write_text(json.dumps(proxy))
+        with service([args.nemo, config], env) as edge:
+            context = ssl.create_default_context(cafile=str(cert))
+            for chain, expected in [(("bad",), 400), (("192.0.2.1", "192.0.2.2"), 400),
+                                    (("192.0.2.1",), 200), ((), 200)]:
+                conn = HTTPSConnection("localhost", int(edge["listen"].split(":")[-1]),
+                                       context=context, timeout=5)
+                try:
+                    conn.putrequest("GET", "/healthz")
+                    for hop in chain:
+                        conn.putheader("X-Forwarded-For", hop)
+                    conn.endheaders()
+                    with conn.getresponse() as response:
+                        assert response.status == expected
+                finally:
+                    conn.close()
+            print("Trusted proxy identity rejection and recovery passed")
 
 
 if __name__ == "__main__":

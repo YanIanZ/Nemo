@@ -133,7 +133,10 @@ async fn route(
     cache: Arc<cache::Cache>,
     trace: &mut Option<AuthTrace>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
-    let ip = gate.client(ip, request.headers());
+    let Some(ip) = gate.client(ip, request.headers()) else {
+        gate.metrics.inc_http_rejected();
+        return Ok(reply(StatusCode::BAD_REQUEST, Bytes::new()));
+    };
     let login = is_auth_post(&request);
     if let Err(error) = gate.request(ip, login) {
         gate.metrics.record_error(error.kind());

@@ -11,3 +11,7 @@ See [progress](NEMO_PROGRESS.md), [technical debt](NEMO_TECHNICAL_DEBT.md) and
 Verify optional device field availability with a disposable stock client
 using presence-only diagnostics. Review shared-network false positives
 and counter capacity under load before enabling public access.
+
+## Internal Comfort QA
+
+Before public CI or release, verify availability of the pinned Comfort revision from an approved source. Repeat regression tests if the revision changes.

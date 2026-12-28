@@ -10,7 +10,10 @@ listener requires gateway authorization, rate limiting, trusted proxy policy,
 private diagnostics, dependency audit and independent review. Kelp must issue
 opaque one-use tickets. Reusable passwords have no place in game packets.
 
-Shield uses the direct TCP address, including when forwarded headers exist.
+TCP admission uses the peer. HTTP admission ignores forwarding headers
+from untrusted peers. A trusted peer may supply a single X-Forwarded-For
+header. Malformed chains, repeated headers and Forwarded from that peer
+return HTTP 400 before Shield and device accounting.
 Three separate Shield engines bound connection attempts, all parsed requests
 and credential/refresh POSTs. The latter allows 4 per second per IP with
 burst 12. Local clients share these budgets. Rate denial closes the connection.
@@ -50,3 +53,7 @@ expire after ten minutes. Both tables have a 4096-entry cap. Sweeping is
 lazy on activity. At capacity, new associations are skipped and requests
 requiring new counters return 503. Process restart clears all state.
 Review shared-network limits and client disclosure before public rollout.
+
+## Internal Comfort QA
+
+The internal build requires access to Comfort commit c63b015. Keep the Git source and lockfile aligned. The branch name does not establish release status.

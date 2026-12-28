@@ -12,7 +12,7 @@
    forwarded addresses. In an isolated QA namespace only, up to eight exact
    loopback IPs may be listed. Every process able to bind a trusted address
    gains proxy trust. Require exclusive access and overwrite X-Forwarded-For
-   at ingress. Duplicate headers or Forwarded fall back to the peer.
+   at ingress. Repeated or malformed XFF and Forwarded from trusted peers return 400.
    TCP admission always uses the peer. Keep public forwarding disabled.
 4. Save the previous PEM set privately. Stage replacements, validate the
    config and signal HUP. Verify tls_reload and each SNI using a fresh

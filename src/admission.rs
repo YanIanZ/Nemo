@@ -39,13 +39,17 @@ impl Admission {
         })
     }
 
-    pub fn client(&self, peer: IpAddr, headers: &hyper::HeaderMap) -> IpAddr {
-        let mut values = headers.get_all("x-forwarded-for").iter();
-        let xff = values.next().and_then(|v| v.to_str().ok());
-        if values.next().is_some() || headers.contains_key("forwarded") {
-            return peer;
+    pub fn client(&self, peer: IpAddr, headers: &hyper::HeaderMap) -> Option<IpAddr> {
+        if !self.proxies.is_trusted(peer) {
+            return self.proxies.checked_client_ip(peer, None, None);
         }
-        self.proxies.resolve_client_ip(peer, xff, None)
+        // The configured ingress overwrites XFF. Do not trust a second header family.
+        let mut values = headers.get_all("x-forwarded-for").iter();
+        let xff = values.next().map(|v| v.to_str()).transpose().ok()?;
+        if values.next().is_some() || headers.contains_key("forwarded") {
+            return None;
+        }
+        self.proxies.checked_client_ip(peer, xff, None)
     }
 
     fn now(&self) -> u64 {
@@ -126,12 +130,29 @@ mod tests {
             Admission::new(&Default::default(), &[])
                 .unwrap()
                 .client(peer, &headers),
-            peer
+            Some(peer)
         );
         let gate = Admission::new(&Default::default(), &[peer]).unwrap();
-        assert_eq!(gate.client(peer, &headers).to_string(), "192.0.2.2");
+        assert_eq!(
+            gate.client(peer, &headers).unwrap().to_string(),
+            "192.0.2.2"
+        );
         headers.append("x-forwarded-for", "192.0.2.3".parse().unwrap());
-        assert_eq!(gate.client(peer, &headers), peer);
+        assert_eq!(gate.client(peer, &headers), None);
+        for value in ["invalid", "192.0.2.1, bad", "", "192.0.2.3,"] {
+            headers.insert("x-forwarded-for", value.parse().unwrap());
+            assert_eq!(gate.client(peer, &headers), None);
+        }
+        headers.clear();
+        assert_eq!(gate.client(peer, &headers), Some(peer));
+        headers.insert("forwarded", "for=192.0.2.1".parse().unwrap());
+        assert_eq!(gate.client(peer, &headers), None);
+        assert_eq!(
+            Admission::new(&Default::default(), &[])
+                .unwrap()
+                .client(peer, &headers),
+            Some(peer)
+        );
     }
 
     #[test]
