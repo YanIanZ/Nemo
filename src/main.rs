@@ -427,7 +427,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         _ => return Err("usage: nemo [--check-config] CONFIG.json".into()),
     };
     let cfg = config::Config::load(Path::new(path))?;
-    let cache = Arc::new(cache::Cache::load(&cfg.cache, cfg.cache_origin.as_ref())?);
+    let cache = Arc::new(cache::Cache::load(
+        &cfg.cache,
+        cfg.cache_origin.as_ref(),
+        cfg.items_dat.as_deref(),
+    )?);
     let cfg = Arc::new(cfg);
     let (mut acceptor, expiry) = load_tls(&cfg)?;
     let gate = Arc::new(admission::Admission::new(

@@ -206,3 +206,16 @@ errors. Connect times include TCP and TLS. CPU covers the child lifetime.
 Peak RSS is the cumulative maximum across children in platform units.
 The auth workload measures rejection and backpressure without Kelp.
 Do not extrapolate from these samples to production or legacy performance.
+
+### Automatic Kelp catalog
+
+Set `"items_dat": "/qa/public/items.dat"` in Nemo's JSON config and
+`KELP_QA_ITEMS=/qa/public/items.dat` in Kelp. Set Kelp's
+`KELP_QA_CDN_HOST` to Nemo's TLS hostname. Restart both for each catalog.
+Nemo computes the numeric Kelp checksum at startup and publishes all three
+paths described above. Avoid a duplicate explicit cache or origin key.
+This dedicated snapshot accepts 6 bytes through 8 MiB and counts toward
+the 16 MiB total. Use only files you have permission to distribute.
+
+The dashboard accepts 3–20 ASCII letters or digits. Kelp keeps registered
+capitalization and treats case variants as the same account.

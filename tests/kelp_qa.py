@@ -6,10 +6,38 @@ import os
 from pathlib import Path
 import select
 import signal
+import ssl
 import subprocess
 import sys
 import tempfile
 import uuid
+from urllib.error import HTTPError
+from urllib.request import build_opener, HTTPSHandler, ProxyHandler, Request
+
+
+def check_catalog(url, cert, catalog, checksum):
+    client = build_opener(ProxyHandler({}), HTTPSHandler(context=ssl.create_default_context(cafile=str(cert))))
+    for key in (f"gtps-item-dat/{checksum}.dat", f"gtps-v26-{checksum}/items.dat",
+                f"gtps-v26-{checksum}/game/items.dat"):
+        path = url + "/cache/" + key
+        with client.open(path, timeout=8) as response:
+            assert response.headers.get_content_type() == "application/octet-stream"
+            assert response.read() == catalog.read_bytes()
+            tag = response.headers["ETag"]
+        try:
+            client.open(Request(path, headers={"If-None-Match": tag}), timeout=8)
+        except HTTPError as error:
+            assert error.code == 304
+        else:
+            raise AssertionError("expected conditional cache response")
+    try:
+        client.open(url + f"/cache/gtps-v26-{checksum ^ 1}/items.dat", timeout=8)
+    except HTTPError as error:
+        assert error.code == 404
+    else:
+        raise AssertionError("wrong catalog advertised")
+    print("HTTPS items.dat, aliases, conditional requests and unknown checksum passed")
+
 
 
 @contextmanager
@@ -39,7 +67,12 @@ def run(tmp, args):
         env["KELP_QA_HANDOFF"] = "1"
     env["KELP_QA_PROTOCOL"] = args.protocol
     catalog = tmp / "items.dat"
-    catalog.write_bytes(bytes(6))
+    catalog.write_bytes(bytes(range(256)) * 64)
+    checksum = 0x55555555
+    for byte in catalog.read_bytes():
+        checksum = (((checksum << 5) | (checksum >> 27)) + byte) & 0xffffffff
+    env["KELP_QA_CDN_HOST"] = "localhost"
+    env["KELP_QA_EXPECT_HASH"] = str(checksum)
     env["KELP_QA_ITEMS"] = str(catalog)
     cert, key = tmp / "cert.pem", tmp / "key.pem"
     subprocess.run(["openssl", "req", "-x509", "-nodes", "-days", "1",
@@ -61,10 +94,11 @@ def run(tmp, args):
         config = tmp / "qa.json"
         config.write_text(json.dumps(dict(
             listen="127.0.0.1:0", game="127.0.0.1:" + port, login_host="localhost", trace_auth=args.trace_auth,
-            certificate=str(cert), private_key=str(key),
+            certificate=str(cert), private_key=str(key), items_dat=str(catalog),
             control_socket=str(accounts / "control.sock"))))
         with service([args.nemo, config], env) as edge:
             url = "https://localhost:" + edge["listen"].split(":")[-1]
+            check_catalog(url, cert, catalog, checksum)
             if args.webkit or args.webkit_restart:
                 probe = [tmp / "probe", url, tmp / "leaf.der",
                          (transport / "enet_client").resolve(), port]
@@ -72,7 +106,7 @@ def run(tmp, args):
                     subprocess.run(probe, check=True, env=env, timeout=60)
                 if args.webkit_restart:
                     profile = str(uuid.uuid4())
-                    menu_env = dict(env, KELP_QA_EXPECT_NAME="menuqatester")
+                    menu_env = dict(env, KELP_QA_EXPECT_NAME="MenuQaTester")
                     try:
                         for phase in ("register", "resume"):
                             subprocess.run([*probe, profile, phase], check=True,

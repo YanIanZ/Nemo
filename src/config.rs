@@ -27,6 +27,7 @@ pub struct Config {
     pub login_host: String,
     pub login_port: Option<std::num::NonZeroU16>,
     pub control_socket: Option<PathBuf>,
+    pub items_dat: Option<PathBuf>,
     pub cache_origin: Option<Origin>,
     #[serde(default)]
     pub trace_auth: bool,

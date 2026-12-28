@@ -69,6 +69,7 @@ impl Cache {
     pub fn load(
         paths: &BTreeMap<String, PathBuf>,
         origin: Option<&crate::config::Origin>,
+        items: Option<&std::path::Path>,
     ) -> io::Result<Self> {
         let mut assets = BTreeMap::new();
         let mut remaining = TOTAL;
@@ -92,6 +93,30 @@ impl Cache {
             }
             remaining -= data.len();
             assets.insert(key.clone(), Asset::new(data.into()));
+        }
+        if let Some(path) = items {
+            const MAX_ITEMS: usize = 8 * 1024 * 1024;
+            let metadata = path.symlink_metadata()?;
+            let limit = remaining.min(MAX_ITEMS);
+            if !metadata.is_file() || !(6..=limit as u64).contains(&metadata.len()) {
+                return Err(io::Error::other(
+                    "invalid items.dat or cache budget exceeded",
+                ));
+            }
+            let mut data = Vec::new();
+            File::open(path)?
+                .take(limit as u64 + 1)
+                .read_to_end(&mut data)?;
+            if data.len() as u64 != metadata.len() {
+                return Err(io::Error::other("items.dat changed during read"));
+            }
+            let hash = data.iter().fold(0x5555_5555_u32, |sum, byte| {
+                sum.rotate_left(5).wrapping_add(u32::from(*byte))
+            });
+            let key = format!("gtps-item-dat/{hash}.dat");
+            if assets.insert(key, Asset::new(data.into())).is_some() {
+                return Err(io::Error::other("duplicate items.dat cache key"));
+            }
         }
         if let Some(cfg) = origin {
             let mut seen = std::collections::BTreeSet::new();
@@ -174,4 +199,25 @@ fn aliases_and_invalid_paths() {
     ] {
         assert!(resolve(key).is_none());
     }
+}
+
+#[test]
+fn catalog_limits_and_conflicts() -> io::Result<()> {
+    let path = std::env::temp_dir().join(format!("nemo-items-{}", std::process::id()));
+    let file = File::create_new(&path)?;
+    let empty = BTreeMap::new();
+    for size in [5, 8 * 1024 * 1024 + 1] {
+        file.set_len(size)?;
+        assert!(Cache::load(&empty, None, Some(&path)).is_err());
+    }
+    file.set_len(6)?;
+    let cache = Cache::load(&empty, None, Some(&path))?;
+    let key = cache.0.keys().next().unwrap().clone();
+    let manifest = BTreeMap::from([(key, path.clone())]);
+    assert!(Cache::load(&manifest, None, Some(&path)).is_err());
+    file.set_len(8 * 1024 * 1024)?;
+    let result = Cache::load(&empty, None, Some(&path));
+    std::fs::remove_file(&path)?;
+    assert!(result.is_ok());
+    Ok(())
 }
