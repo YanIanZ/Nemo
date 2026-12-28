@@ -57,6 +57,60 @@ fn cookie<'a>(headers: &'a hyper::HeaderMap, prefix: &str) -> Option<&'a str> {
     tokens.next().is_none().then_some(token)
 }
 
+// Diagnostic only. Never use client-supplied fields as proof of identity.
+pub fn refresh_shape(body: &[u8]) -> &'static str {
+    fn pair(body: &[u8]) -> bool {
+        let (mut refresh, mut data) = (false, false);
+        for (key, value) in form_urlencoded::parse(body) {
+            if !value.is_empty() {
+                refresh |= key == "refreshToken";
+                data |= key == "clientData";
+            }
+        }
+        refresh && data
+    }
+    if body.is_empty() {
+        return "empty";
+    }
+    if let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(body) {
+        return if ["refreshToken", "clientData"].iter().all(|key| {
+            fields
+                .get(*key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+        }) {
+            "json"
+        } else {
+            "other"
+        };
+    }
+    if pair(body) {
+        return "form";
+    }
+    let mut fields = form_urlencoded::parse(body);
+    if let Some((key, _)) = fields.next() {
+        if fields.next().is_none() && pair(key.as_bytes()) {
+            return "wrapped_form";
+        }
+    }
+    "other"
+}
+
+#[test]
+fn refresh_shapes_are_fixed_labels() {
+    assert_eq!(refresh_shape(b"refreshToken=a&clientData=b"), "form");
+    assert_eq!(
+        refresh_shape(b"refreshToken%3Da%26clientData%3Db="),
+        "wrapped_form"
+    );
+    assert_eq!(
+        refresh_shape(br#"{"refreshToken":"a","clientData":"b"}"#),
+        "json"
+    );
+    assert_eq!(refresh_shape(b"refreshToken=a&clientData="), "other");
+    assert_eq!(refresh_shape(b""), "empty");
+}
+
 pub struct Gateway {
     socket: PathBuf,
     worker: tokio::sync::Semaphore,

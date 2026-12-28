@@ -1,4 +1,5 @@
 use comfort_core::{ComfortResult, ShieldConfig};
+use comfort_security::proxy::TrustedProxyPolicy;
 use comfort_security::{metrics::SentinelMetrics, shield::ShieldEngine};
 use std::{
     net::IpAddr,
@@ -7,6 +8,7 @@ use std::{
 };
 
 pub struct Admission {
+    proxies: TrustedProxyPolicy,
     start: Instant,
     latency: [AtomicU64; 5],
     connections: ShieldEngine,
@@ -16,20 +18,34 @@ pub struct Admission {
 }
 
 impl Admission {
-    pub fn new() -> Self {
+    pub fn new(budget: &crate::config::LoginBudget, proxies: &[IpAddr]) -> ComfortResult<Self> {
+        let entries = proxies
+            .iter()
+            .map(|ip| format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }))
+            .collect::<Vec<_>>();
         let login = ShieldConfig {
-            per_ip_rps: 4,
-            per_ip_burst: 12,
+            per_ip_rps: budget.rps,
+            per_ip_burst: budget.burst,
             ..Default::default()
         };
-        Self {
+        Ok(Self {
+            proxies: TrustedProxyPolicy::from_cidr_strings(&entries)?,
             start: Instant::now(),
             latency: Default::default(),
             connections: ShieldEngine::new(Default::default(), 0),
             requests: ShieldEngine::new(Default::default(), 0),
             login: ShieldEngine::new(login, 0),
             metrics: SentinelMetrics::default(),
+        })
+    }
+
+    pub fn client(&self, peer: IpAddr, headers: &hyper::HeaderMap) -> IpAddr {
+        let mut values = headers.get_all("x-forwarded-for").iter();
+        let xff = values.next().and_then(|v| v.to_str().ok());
+        if values.next().is_some() || headers.contains_key("forwarded") {
+            return peer;
         }
+        self.proxies.resolve_client_ip(peer, xff, None)
     }
 
     fn now(&self) -> u64 {
@@ -88,7 +104,7 @@ mod tests {
 
     #[test]
     fn login_burst_spares_discovery_and_refills() {
-        let gate = Admission::new();
+        let gate = Admission::new(&Default::default(), &[]).unwrap();
         let ip = "127.0.0.1".parse().unwrap();
         for _ in 0..12 {
             gate.request(ip, true).unwrap();
@@ -102,8 +118,25 @@ mod tests {
     }
 
     #[test]
+    fn proxy_trust_is_explicit() {
+        let peer = "127.0.0.1".parse().unwrap();
+        let mut headers = hyper::HeaderMap::new();
+        headers.insert("x-forwarded-for", "192.0.2.1, 192.0.2.2".parse().unwrap());
+        assert_eq!(
+            Admission::new(&Default::default(), &[])
+                .unwrap()
+                .client(peer, &headers),
+            peer
+        );
+        let gate = Admission::new(&Default::default(), &[peer]).unwrap();
+        assert_eq!(gate.client(peer, &headers).to_string(), "192.0.2.2");
+        headers.append("x-forwarded-for", "192.0.2.3".parse().unwrap());
+        assert_eq!(gate.client(peer, &headers), peer);
+    }
+
+    #[test]
     fn overload_recovers() {
-        let gate = Admission::new();
+        let gate = Admission::new(&Default::default(), &[]).unwrap();
         let ip = "::1".parse().unwrap();
         assert!(!gate.connect(ip, 60));
         assert!(gate.connect(ip, 0));

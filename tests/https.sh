@@ -43,6 +43,13 @@ curl_qa=(curl --noproxy '*' --resolve "localhost:$port:127.0.0.1" --cacert "$tmp
 printf 'server|127.0.0.1\nport|64645\ntype|1\nloginurl|localhost:%s\nmeta|-\nRTENDMARKERBS1001' "$port" >"$tmp/expected"
 "${curl_qa[@]}" -f -X POST "$url" >"$tmp/actual"
 cmp "$tmp/expected" "$tmp/actual"
+for protocol in 1.1 2; do
+    test "$("${curl_qa[@]}" --http"$protocol" -f -X POST -o "$tmp/protocol" -w '%{http_version}' "$url")" = "$protocol"
+    cmp "$tmp/expected" "$tmp/protocol"
+done
+for version in 1.2 1.3; do
+    "${curl_qa[@]}" --tlsv"$version" --tls-max "$version" -f -X POST "$url" | cmp "$tmp/expected" -
+done
 curl --noproxy '*' --resolve "nemo.test:$port:127.0.0.1" \
     --cacert "$tmp/sni-cert.pem" --max-time 8 -fsS -X POST \
     "https://nemo.test:$port/growtopia/server_data.php" >"$tmp/sni"

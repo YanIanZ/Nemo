@@ -16,6 +16,10 @@ pub struct Certificate {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
+    pub login_budget: LoginBudget,
+    #[serde(default)]
+    pub trusted_proxies: Vec<std::net::IpAddr>,
     pub listen: SocketAddr,
     pub game: SocketAddr,
     #[serde(default)]
@@ -55,6 +59,10 @@ impl Config {
         }
         let config: Self = serde_json::from_slice(&bytes)?;
         if config.sni.len() > 128
+            || !(1..=4).contains(&config.login_budget.rps)
+            || !(1..=12).contains(&config.login_budget.burst)
+            || config.trusted_proxies.len() > 8
+            || config.trusted_proxies.iter().any(|ip| !ip.is_loopback())
             || config
                 .sni
                 .keys()
@@ -97,4 +105,17 @@ fn forwarded_login_authority() {
     assert_eq!(config.authority(8446), "localhost");
     config.login_port = None;
     assert_eq!(config.authority(8446), "localhost:8446");
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LoginBudget {
+    pub rps: u32,
+    pub burst: u32,
+}
+
+impl Default for LoginBudget {
+    fn default() -> Self {
+        Self { rps: 4, burst: 12 }
+    }
 }

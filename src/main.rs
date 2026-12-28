@@ -10,11 +10,11 @@ use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     body::{Bytes, Incoming},
     header,
-    server::conn::http1,
+    server::conn::{http1, http2},
     service::service_fn,
     Method, Request, Response, StatusCode,
 };
-use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use std::{
     convert::Infallible,
     io::{self, Read},
@@ -127,8 +127,10 @@ async fn route(
     gateway: Option<Arc<auth::Gateway>>,
     gate: Arc<admission::Admission>,
     ip: std::net::IpAddr,
-    cache: &cache::Cache,
+    cache: Arc<cache::Cache>,
+    trace: &mut Option<AuthTrace>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
+    let ip = gate.client(ip, request.headers());
     let login = is_auth_post(&request);
     if let Err(error) = gate.request(ip, login) {
         gate.metrics.record_error(error.kind());
@@ -199,6 +201,11 @@ async fn route(
     } else {
         Bytes::new()
     };
+    if let Some(trace) = trace {
+        if method == Method::POST && matches!(trace.endpoint, "checktoken" | "refresh") {
+            trace.refresh_shape = Some(auth::refresh_shape(&body));
+        }
+    }
     if let Some(response) = discovery_reply {
         return Ok(response);
     }
@@ -279,6 +286,7 @@ struct AuthTrace {
     endpoint: &'static str,
     method: &'static str,
     has_cookie: bool,
+    refresh_shape: Option<&'static str>,
 }
 
 impl AuthTrace {
@@ -301,6 +309,7 @@ impl AuthTrace {
         Some(Self {
             endpoint,
             method,
+            refresh_shape: None,
             has_cookie: auth::saved_session(request.headers()).is_some(),
         })
     }
@@ -311,7 +320,7 @@ impl AuthTrace {
             serde_json::json!({
                 "event":"qa_auth", "endpoint":self.endpoint, "method":self.method,
                 "status":response.status().as_u16(), "elapsed_ms":elapsed.as_millis(),
-                "has_session_cookie":self.has_cookie,
+                "has_session_cookie":self.has_cookie, "refresh_shape":self.refresh_shape,
                 "issued_session_cookie":issued_session(response.headers()),
             })
         );
@@ -365,7 +374,7 @@ fn load_tls(
         )?;
     }
     let mut tls = (*certificates.build_server_config(true)?).clone();
-    tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_secs() as i64;
@@ -393,6 +402,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let cache = Arc::new(cache::Cache::load(&cfg.cache, cfg.cache_origin.as_ref())?);
     let cfg = Arc::new(cfg);
     let (mut acceptor, expiry) = load_tls(&cfg)?;
+    let gate = Arc::new(admission::Admission::new(
+        &cfg.login_budget,
+        &cfg.trusted_proxies,
+    )?);
     if check {
         cfg.discovery.build(cfg.game, &cfg.login_host)?;
         println!(
@@ -401,7 +414,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         );
         return Ok(());
     }
-    let gate = Arc::new(admission::Admission::new());
+
     gate.metrics.set_tls_expiry_remaining_secs(expiry);
     let mut reload = JoinSet::new();
     #[cfg(unix)]
@@ -532,31 +545,41 @@ impl Edge {
             gate,
             cache,
         } = self;
+        let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
+        let metrics = gate.clone();
         let mut http = http1::Builder::new();
         http.timer(TokioTimer::new())
             .header_read_timeout(REQUEST_TIMEOUT)
             .max_buf_size(8192)
             .keep_alive(true);
         let count = AtomicUsize::new(0);
-        let service = service_fn(|request| {
+        let service = service_fn(move |mut request: Request<Incoming>| {
             let started = std::time::Instant::now();
-            let observer = &gate;
+            let observer = gate.clone();
             let last = count.fetch_add(1, Ordering::Relaxed) >= 15;
             let budget = if is_auth_post(&request) {
                 auth_budget()
             } else {
                 REQUEST_TIMEOUT
             };
-            let trace = AuthTrace::reserve(&request, &trace_budget);
-            let work = route(
-                request,
-                discovery.clone(),
-                gateway.clone(),
-                gate.clone(),
-                ip,
-                &cache,
-            );
+            let mut trace = AuthTrace::reserve(&request, &trace_budget);
+            let valid = normalize_authority(&mut request);
+            let discovery = discovery.clone();
+            let gateway = gateway.clone();
+            let cache = cache.clone();
             async move {
+                let work = route(
+                    request,
+                    discovery,
+                    gateway,
+                    observer.clone(),
+                    ip,
+                    cache,
+                    &mut trace,
+                );
+                if !valid {
+                    return Ok(reply(StatusCode::BAD_REQUEST, Bytes::new()));
+                }
                 let mut response = timeout(budget, work)
                     .await
                     .unwrap_or_else(|_| Ok(reply(StatusCode::REQUEST_TIMEOUT, Bytes::new())))?;
@@ -565,7 +588,9 @@ impl Edge {
                 if let Some(trace) = trace {
                     trace.finish(&response, elapsed);
                 }
-                if last || response.status() == StatusCode::REQUEST_TIMEOUT {
+                if h2 {
+                    response.headers_mut().remove(header::CONNECTION);
+                } else if last || response.status() == StatusCode::REQUEST_TIMEOUT {
                     response.headers_mut().insert(
                         header::CONNECTION,
                         header::HeaderValue::from_static("close"),
@@ -574,21 +599,80 @@ impl Edge {
                 Ok::<_, Infallible>(response)
             }
         });
-        let connection = http.serve_connection(TokioIo::new(tls), service);
-        tokio::pin!(connection);
-        let result = tokio::select! {
-            result = &mut connection => Some(result),
-            _ = stopping.changed() => None,
-            _ = tokio::time::sleep(Duration::from_secs(15)) => None,
-        };
-        if let Some(result) = result {
-            if result.is_err() {
-                gate.metrics
-                    .record_error(comfort_core::ErrorKind::Transport);
-            }
+        macro_rules! drain {
+            ($connection:expr) => {{
+                let connection = $connection;
+                tokio::pin!(connection);
+                let result = tokio::select! {
+                    result = &mut connection => Some(result),
+                    _ = stopping.changed() => None,
+                    _ = tokio::time::sleep(Duration::from_secs(15)) => None,
+                };
+                if let Some(result) = result {
+                    if result.is_err() {
+                        metrics
+                            .metrics
+                            .record_error(comfort_core::ErrorKind::Transport);
+                    }
+                } else {
+                    connection.as_mut().graceful_shutdown();
+                    let _ = timeout(auth_budget(), connection).await;
+                }
+            }};
+        }
+        let io = TokioIo::new(tls);
+        if h2 {
+            let mut builder = http2::Builder::new(TokioExecutor::new());
+            builder
+                .max_concurrent_streams(8)
+                .max_header_list_size(8192)
+                .initial_stream_window_size(8192)
+                .max_send_buf_size(65536)
+                .max_pending_accept_reset_streams(16)
+                .max_local_error_reset_streams(16);
+            drain!(builder.serve_connection(io, service));
         } else {
-            connection.as_mut().graceful_shutdown();
-            let _ = timeout(auth_budget(), connection).await;
+            drain!(http.serve_connection(io, service));
         }
     }
+}
+
+fn normalize_authority<B>(request: &mut Request<B>) -> bool {
+    if request.version() != hyper::Version::HTTP_2 {
+        return request.uri().authority().is_none();
+    }
+    let Some(authority) = request.uri().authority() else {
+        return false;
+    };
+    if request.uri().scheme_str() != Some("https") || authority.as_str().contains('@') {
+        return false;
+    }
+    let Ok(value) = header::HeaderValue::from_str(authority.as_str()) else {
+        return false;
+    };
+    if request
+        .headers()
+        .get_all(header::HOST)
+        .iter()
+        .any(|host| !host.as_bytes().eq_ignore_ascii_case(value.as_bytes()))
+    {
+        return false;
+    }
+    request.headers_mut().insert(header::HOST, value);
+    true
+}
+
+#[test]
+fn h2_authority_cannot_override_login_host() {
+    let mut request = Request::builder()
+        .version(hyper::Version::HTTP_2)
+        .uri("https://localhost:8443/player/login/dashboard")
+        .body(())
+        .unwrap();
+    assert!(normalize_authority(&mut request));
+    assert_eq!(request.headers()[header::HOST], "localhost:8443");
+    request
+        .headers_mut()
+        .append(header::HOST, header::HeaderValue::from_static("other.test"));
+    assert!(!normalize_authority(&mut request));
 }

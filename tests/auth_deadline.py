@@ -29,7 +29,7 @@ def run(binary, root):
                 def refresh(origin="https://localhost:" + str(port)):
                     conn = HTTPSConnection("localhost", port, context=context, timeout=17)
                     try:
-                        conn.request("POST", "/player/growid/validate/checktoken", b"private-body",
+                        conn.request("POST", "/player/growid/validate/checktoken", b"refreshToken%3Dprivate-token%26clientData%3Dprivate-body=",
                                      {"Cookie": "__Host-nemo_session=private-cookie", "Origin": origin})
                         response = conn.getresponse()
                         response.read()
@@ -89,6 +89,7 @@ def run(binary, root):
             assert b"private-" not in log and b"invalid.test" not in log
             events = [json.loads(line) for line in log.splitlines()]
             assert [e["status"] for e in events] == [403, 503, 408, 504, 200, 200]
+            assert events[1]["refresh_shape"] == "wrapped_form"
             assert events[2]["elapsed_ms"] >= 4900
             assert events[3]["elapsed_ms"] >= 10900
             assert all(e["endpoint"] == "refresh" and not e["issued_session_cookie"] for e in events[:-1])
