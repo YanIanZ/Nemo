@@ -49,3 +49,5 @@ using new cookie jars and an untrusted forwarding header.
 ## Internal Comfort QA
 
 Pinned Comfort security/1.4-internal at c63b015. Package metadata still reports 1.2.0-rc.1.
+
+Internal QA advanced to Comfort security/1.4-internal revision 418e75e.

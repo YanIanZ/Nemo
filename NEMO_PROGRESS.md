@@ -2,7 +2,7 @@
 
 ## Audit and implementation order
 
-Baseline 931c3db. Internal QA now pins Comfort c63b015. Legacy main
+Baseline 931c3db. Internal QA now pins Comfort 418e75e. Legacy main
 5b338ca supersedes the older migration notes. No player store is an input.
 
 1. Bound ingress. src/main.rs limits tasks but accepts every peer before TLS.

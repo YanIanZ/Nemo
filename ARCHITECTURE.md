@@ -4,7 +4,7 @@ Nemo owns HTTPS, AIO, and edge services. Kelp owns accounts, tickets and the
 game runtime. Wureta is a read-only behavioral reference.
 
 Nemo 0.1.0-dev uses the Comfort security crate at revision
-`c63b015b7bffbd0d0045d15755e833cc04e92930`. Its TLS manager validates PEM
+`418e75ed4737acd5c3f8c304ab103724640cbf5a`. Its TLS manager validates PEM
 material and supplies the Rustls certificate resolver. Tokio owns socket
 scheduling and shutdown. Hyper parses HTTP/1.1 and HTTP/2 selected by TLS ALPN. Nemo owns routing, configuration
 and admission budgets. ComfortEngine remains in Kelp. Comfort's game transport

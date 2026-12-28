@@ -56,4 +56,4 @@ Review shared-network limits and client disclosure before public rollout.
 
 ## Internal Comfort QA
 
-The internal build requires access to Comfort commit c63b015. Keep the Git source and lockfile aligned. The branch name does not establish release status.
+The internal build requires access to Comfort commit 418e75e. Keep the Git source and lockfile aligned. The branch name does not establish release status.

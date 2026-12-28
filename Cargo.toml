@@ -9,8 +9,8 @@ license-file = "LICENSE"
 publish = false
 
 [dependencies]
-comfort-core = { git = "https://github.com/YanIanZ/Comfort.git", rev = "c63b015b7bffbd0d0045d15755e833cc04e92930" }
-comfort-security = { git = "https://github.com/YanIanZ/Comfort.git", rev = "c63b015b7bffbd0d0045d15755e833cc04e92930" }
+comfort-core = { git = "https://github.com/YanIanZ/Comfort.git", rev = "418e75ed4737acd5c3f8c304ab103724640cbf5a" }
+comfort-security = { git = "https://github.com/YanIanZ/Comfort.git", rev = "418e75ed4737acd5c3f8c304ab103724640cbf5a" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
