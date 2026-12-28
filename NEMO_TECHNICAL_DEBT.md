@@ -2,7 +2,7 @@
 
 * P0. Loopback only. Form cookies bind the browser.
   5.63 submitted the form cookie. Verify other platforms and session loss.
-  Trust only the socket peer. No proxy headers, external listener or remote admin.
+  Default to socket peers. Isolate any opt-in loopback proxy. No external listener or remote admin.
 * P0. ShieldEngine::check_connection_admission consumes rate tokens and global
   utilization. It has no release handle for max_connections_per_ip. Propose
   an additive try_acquire_connection returning a bounded RAII lease in
@@ -15,8 +15,7 @@
 * Comfort core ModuleManager and comfort-net transport do not own a Hyper
   listener. Keep Tokio scheduling, signals and JoinSet in Nemo. No game engine
   dependency. Keep Comfort errors internal and use ErrorKind HTTP mappings.
-* HTTP/2 deferred. Hyper has only http1 enabled. Require stream admission, flow
-  control, header limits, reset budgets, GOAWAY and WebView ALPN tests first.
+* HTTP/2 needs multiplexed cancellation, GOAWAY and stock WebView coverage.
 * Sentinel shutdown counters cover the edge. Added handler buckets and SIGUSR1. Still need
   representative load measurements, fuzzing and restart drills.
 * Kelp listener.rs serializes control transactions and allows ten seconds.

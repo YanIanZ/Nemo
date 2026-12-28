@@ -7,11 +7,17 @@ discovery and login for Kelp QA.
 Nemo uses [A2NC 1.0](LICENSE), a custom source-available license that adds
 restrictions on Claude usage to the Apache License 2.0 terms.
 
-## Python reference implementation
+## Rust gateway
+
+Build with `cargo build --locked` and use the [Rust configuration](#rust-foundation).
+The listener is loopback-only. TLS 1.2 and 1.3 negotiate HTTP/2 or HTTP/1.1.
+See [saved login diagnostics](docs/SAVED_LOGIN.md) and [recovery](docs/RECOVERY.md).
+
+## Python QA reference
 
 Nemo serves HTTPS discovery for local Kelp QA. It accepts POST requests at
 `/growtopia/server_data.php` and advertises the loopback UDP endpoint supplied
-at launch. Nemo and Kelp run as separate processes. Nemo uses the Python 3
+at launch. Nemo and Kelp run as separate processes. The reference uses the Python 3
 standard library and requires a TLS certificate and private key. With `--control-socket`, Nemo serves the QA login dashboard and forwards login
 and registration to Kelp over its Unix socket.
 
@@ -126,7 +132,7 @@ GET to /cache/KEY with localhost SNI and Host. Comfort verifies the certificate
 with its standard roots plus the configured CA. Use explicit Content-Length
 or chunked framing and no content encoding. No redirects, query strings,
 client cookies or authorization forwarding. Two simultaneous fetches maximum,
-one per key. Busy returns 503, timeout 504 after two seconds and invalid
+one per key. Up to 16 callers share cache lookups with a two-second lock deadline. Busy returns 503, timeout 504 after two seconds and invalid
 responses 502. Each slot holds at most 4 MiB of content for 60 seconds or a
 404 for five seconds. Run `python3 -B tests/origin_qa.py`.
 
@@ -164,7 +170,7 @@ selection and the read-only tilesheet preflight. No client assets are included.
 
 ### Two-client QA
 
-Use matching Kelp server, host and client binaries from Kelp d98f538 or
+Use matching Kelp server, host and client binaries from Kelp 5efd553 or
 a compatible build. From that repository build with cargo build --locked and
 tools/build_transport.sh as documented in its docs/LISTENER.md. From Nemo run
 
@@ -181,3 +187,22 @@ authentication events. Each includes endpoint class, method, status, elapsed
 milliseconds and cookie presence flags. Form contents and cookie values are
 excluded. The HTTPS suite includes a stalled socket, worker contention,
 recovery and delayed two-operation registration.
+
+### Kelp control v1
+
+Use Kelp 5efd553 or a compatible v1 build. Nemo prefixes requests with
+`ff 01` and never retries with an older version. POST `/player/logout`
+requires the configured HTTPS Origin, session and form cookies and exactly
+`_token=<form token>` as a URL-encoded form. It requests account-wide
+revocation. Only 204 acknowledges success. If control fails, sign in again
+and treat remote revocation as uncertain. The WebView has no logout button yet.
+
+### Local smoke measurements
+
+Run `python3 -B tests/bench_loopback.py target/release/nemo` after a release
+build. Each scenario starts a disposable gateway. Four concurrent HTTP/1.1
+clients issue ten requests each. Throughput includes connection setup and
+errors. Connect times include TCP and TLS. CPU covers the child lifetime.
+Peak RSS is the cumulative maximum across children in platform units.
+The auth workload measures rejection and backpressure without Kelp.
+Do not extrapolate from these samples to production or legacy performance.
