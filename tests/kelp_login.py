@@ -1,6 +1,7 @@
 """Run HTTPS registration, login, and ENet ticket redemption against local QA."""
 import argparse
 import json
+import os
 from http.cookiejar import CookieJar
 import re
 import secrets
@@ -43,7 +44,7 @@ def main():
     password = secrets.token_urlsafe(24)
 
     def submit(action, secret, form_token):
-        fields = dict(type=action, growId=username, password=secret, _token=form_token)
+        fields = dict(type=action, growId=username if action == "reg" else username.swapcase(), password=secret, _token=form_token)
         body = urlencode(fields)
         with http.open(endpoint + "/player/growid/login/validate", body.encode(), timeout=30) as response:
             if response.headers.get_content_type() != "text/html":
@@ -65,7 +66,7 @@ def main():
             argv.append("deny")
         elif args.saved_world:
             argv.append("world")
-        subprocess.run(argv, input=ticket, check=True, timeout=22 if args.saved_world else 7)
+        subprocess.run(argv, input=ticket, env=dict(os.environ, KELP_QA_EXPECT_NAME=username), check=True, timeout=22 if args.saved_world else 7)
 
     # Browser isolation. A valid token alone cannot exercise a different jar.
     isolated = build_opener(ProxyHandler({}), HTTPSHandler(context=context))
