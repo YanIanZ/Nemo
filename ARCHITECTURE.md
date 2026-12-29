@@ -28,3 +28,33 @@ Nemo associates optional device claims with a short-lived form cookie tag.
 After form validation and before Kelp control calls, it charges separate
 network and client budgets. Saved-session checks use the form cookie when
 available. Kelp receives no new fields and remains the session authority.
+
+## Signed delivery path
+
+```text
+author JSON + approved files -> compiler -> signed immutable store
+                                                 |
+operator pin + public key -----------------------+
+                                                 v
+Comfort TLS + admission -> Hyper -> startup cache / SHA-256 / optional NMD1
+                         |                       |
+                         +-> private Kelp IPC    +-> verified replica
+                                                        |
+                                             Kelp policy + slot checks
+                                                        |
+                                               snapshot subscribers
+```
+
+Each node preloads a bounded snapshot and streams shared byte slices as
+Hyper requests them. Admission reserves capacity before reading an origin
+object. Startup parsing, signature checks and synchronous file reads stay off
+the request path. A separate Tokio runtime, Redis and remote storage are
+unnecessary for this single-node configuration. The immutable disk store
+is durable release history, not an evicting disk cache. Origin objects
+retain their existing memory cache and per-key deduplication.
+
+Comfort provides TLS, request defense, identity parsing and Kelp's item
+constraints. A reusable transport-level permit retained through response
+frames and a generic HTTP timing observer would let Comfort host more
+of the integration. Nemo currently implements these on Hyper. External
+routing and independent node health decisions remain deployment work.

@@ -2,7 +2,7 @@
 use super::{header, reply, Bytes, Full, Response, StatusCode};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read},
     path::PathBuf,
@@ -17,7 +17,12 @@ pub(crate) struct Asset {
     tag: header::HeaderValue,
 }
 
-pub struct Cache(BTreeMap<String, Asset>, Option<crate::origin::Origin>);
+pub struct Cache {
+    local: BTreeMap<String, Asset>,
+    origin: Option<crate::origin::Origin>,
+    origin_keys: BTreeSet<String>,
+    remaining: usize,
+}
 
 impl Asset {
     pub(crate) fn new(body: Bytes) -> Self {
@@ -44,6 +49,35 @@ fn valid(key: &str) -> bool {
         })
 }
 
+fn namespace(key: &str, prefix: &str) -> bool {
+    key.split('/').next() == Some(prefix)
+}
+
+fn configurable(key: &str) -> bool {
+    valid(key)
+        && !key.starts_with("gtps-v26-")
+        && !namespace(key, "sha256")
+        && !namespace(key, "registry")
+}
+
+// Hash aliases, duplicate bodies and byte ranges share a single backing allocation.
+fn insert(assets: &mut BTreeMap<String, Asset>, key: String, bytes: Vec<u8>) -> io::Result<()> {
+    if assets.contains_key(&key) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "duplicate cache key",
+        ));
+    }
+    let asset = Asset::new(bytes.into());
+    let digest = asset.tag.to_str().expect("ASCII SHA-256").trim_matches('"');
+    let canonical = assets
+        .entry(format!("sha256/{digest}"))
+        .or_insert(asset)
+        .clone();
+    assets.insert(key, canonical);
+    Ok(())
+}
+
 fn resolve(key: &str) -> Option<String> {
     if !valid(key) {
         return None;
@@ -55,7 +89,8 @@ fn resolve(key: &str) -> Option<String> {
     if hash.len() > 10
         || hash.is_empty()
         || !hash.bytes().all(|b| b.is_ascii_digit())
-        || resource.starts_with("gtps-item-dat/")
+        || !configurable(resource)
+        || namespace(resource, "gtps-item-dat")
     {
         return None;
     }
@@ -74,7 +109,7 @@ impl Cache {
         let mut assets = BTreeMap::new();
         let mut remaining = TOTAL;
         for (key, path) in paths {
-            if !valid(key) || key.starts_with("gtps-v26-") || !path.symlink_metadata()?.is_file() {
+            if !configurable(key) || !path.symlink_metadata()?.is_file() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "invalid cache entry",
@@ -92,7 +127,7 @@ impl Cache {
                 ));
             }
             remaining -= data.len();
-            assets.insert(key.clone(), Asset::new(data.into()));
+            insert(&mut assets, key.clone(), data)?;
         }
         if let Some(path) = items {
             const MAX_ITEMS: usize = 8 * 1024 * 1024;
@@ -114,17 +149,15 @@ impl Cache {
                 sum.rotate_left(5).wrapping_add(u32::from(*byte))
             });
             let key = format!("gtps-item-dat/{hash}.dat");
-            if assets.insert(key, Asset::new(data.into())).is_some() {
-                return Err(io::Error::other("duplicate items.dat cache key"));
-            }
+            remaining -= data.len();
+            insert(&mut assets, key, data)?;
         }
+        let mut origin_keys = BTreeSet::new();
         if let Some(cfg) = origin {
-            let mut seen = std::collections::BTreeSet::new();
             for key in &cfg.keys {
-                if !valid(key)
-                    || key.starts_with("gtps-v26-")
+                if !configurable(key)
                     || assets.contains_key(key)
-                    || !seen.insert(key)
+                    || !origin_keys.insert(key.clone())
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -133,19 +166,49 @@ impl Cache {
                 }
             }
         }
-        Ok(Self(
-            assets,
-            origin.map(crate::origin::Origin::new).transpose()?,
-        ))
+        Ok(Self {
+            local: assets,
+            origin: origin.map(crate::origin::Origin::new).transpose()?,
+            origin_keys,
+            remaining,
+        })
+    }
+
+    /// Publish the caller's already verified release atomically at startup.
+    pub fn add_release(&mut self, files: Vec<(String, Vec<u8>)>) -> io::Result<()> {
+        let mut remaining = self.remaining;
+        let mut seen = BTreeSet::new();
+        for (key, bytes) in &files {
+            if !valid(key)
+                || key.starts_with("gtps-v26-")
+                || namespace(key, "sha256")
+                || self.local.contains_key(key)
+                || self.origin_keys.contains(key)
+                || !seen.insert(key)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid or conflicting release key",
+                ));
+            }
+            remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "cache budget exceeded")
+            })?;
+        }
+        for (key, bytes) in files {
+            insert(&mut self.local, key, bytes)?;
+        }
+        self.remaining = remaining;
+        Ok(())
     }
 
     pub async fn get(&self, key: &str, headers: &hyper::HeaderMap) -> Response<Full<Bytes>> {
         let Some(key) = resolve(key) else {
             return reply(StatusCode::NOT_FOUND, Bytes::new());
         };
-        let asset = if let Some(local) = self.0.get(&key) {
+        let asset = if let Some(local) = self.local.get(&key) {
             local.clone()
-        } else if let Some(origin) = &self.1 {
+        } else if let Some(origin) = &self.origin {
             match origin.get(&key).await {
                 Ok(asset) => asset,
                 Err(status) => return reply(status, Bytes::new()),
@@ -160,12 +223,39 @@ impl Cache {
             .flat_map(|s| s.split(','))
             .map(str::trim)
             .any(|s| s == "*" || s.strip_prefix("W/").unwrap_or(s) == asset.tag);
+        let size = asset.body.len();
         let mut response = if matched {
             reply(StatusCode::NOT_MODIFIED, Bytes::new())
         } else {
-            reply(StatusCode::OK, asset.body.clone())
+            let (status, body, content_range) = match requested_range(headers, &asset.tag, size) {
+                Selection::Full => (StatusCode::OK, asset.body.clone(), None),
+                Selection::Partial(first, last) => (
+                    StatusCode::PARTIAL_CONTENT,
+                    asset.body.slice(first..=last),
+                    Some(format!("bytes {first}-{last}/{size}")),
+                ),
+                Selection::Invalid => (
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    Bytes::new(),
+                    Some(format!("bytes */{size}")),
+                ),
+            };
+            let count = body.len();
+            let mut response = reply(status, body);
+            let out = response.headers_mut();
+            out.insert(header::CONTENT_LENGTH, header::HeaderValue::from(count));
+            if let Some(value) = content_range {
+                out.insert(header::CONTENT_RANGE, value.parse().expect("numeric range"));
+            }
+            response
         };
+        let immutable =
+            key.starts_with("sha256/") && response.status() != StatusCode::RANGE_NOT_SATISFIABLE;
         let out = response.headers_mut();
+        out.insert(
+            header::ACCEPT_RANGES,
+            header::HeaderValue::from_static("bytes"),
+        );
         out.insert(header::ETAG, asset.tag.clone());
         out.insert(
             header::CONTENT_TYPE,
@@ -177,9 +267,80 @@ impl Cache {
         );
         out.insert(
             header::CACHE_CONTROL,
-            header::HeaderValue::from_static("private, no-cache"),
+            header::HeaderValue::from_static(if immutable {
+                "public, max-age=31536000, immutable"
+            } else {
+                "private, no-cache"
+            }),
         );
         response
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Selection {
+    Full,
+    Partial(usize, usize),
+    Invalid,
+}
+
+// Values bigger than the entire cache can only mean out-of-bounds starts,
+// clipped ends or suffixes spanning the full object. Never wrap a length.
+fn decimal(value: &str) -> Option<usize> {
+    if value.is_empty() || !value.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(value.parse().unwrap_or(usize::MAX))
+}
+
+fn requested_range(
+    headers: &hyper::HeaderMap,
+    tag: &header::HeaderValue,
+    size: usize,
+) -> Selection {
+    let mut ranges = headers.get_all(header::RANGE).iter();
+    let Some(raw) = ranges.next() else {
+        return Selection::Full;
+    };
+    let mut conditions = headers.get_all(header::IF_RANGE).iter();
+    if conditions.next().is_some_and(|value| value != tag) || conditions.next().is_some() {
+        return Selection::Full;
+    }
+    if ranges.next().is_some() {
+        return Selection::Invalid;
+    }
+    let Some((unit, range)) = raw.to_str().ok().and_then(|r| r.trim().split_once('=')) else {
+        return Selection::Invalid;
+    };
+    if !unit.eq_ignore_ascii_case("bytes") {
+        return Selection::Full;
+    }
+    let Some((start, end)) = range.split_once('-') else {
+        return Selection::Invalid;
+    };
+    if size == 0 {
+        return Selection::Invalid;
+    }
+    if start.is_empty() {
+        return match decimal(end) {
+            Some(n) if n > 0 => Selection::Partial(size.saturating_sub(n), size - 1),
+            _ => Selection::Invalid,
+        };
+    }
+    let Some(first) = decimal(start) else {
+        return Selection::Invalid;
+    };
+    let last = if end.is_empty() {
+        size - 1
+    } else if let Some(n) = decimal(end) {
+        n.min(size - 1)
+    } else {
+        return Selection::Invalid;
+    };
+    if first > last {
+        Selection::Invalid
+    } else {
+        Selection::Partial(first, last)
     }
 }
 
@@ -212,7 +373,7 @@ fn catalog_limits_and_conflicts() -> io::Result<()> {
     }
     file.set_len(6)?;
     let cache = Cache::load(&empty, None, Some(&path))?;
-    let key = cache.0.keys().next().unwrap().clone();
+    let key = cache.local.keys().next().unwrap().clone();
     let manifest = BTreeMap::from([(key, path.clone())]);
     assert!(Cache::load(&manifest, None, Some(&path)).is_err());
     file.set_len(8 * 1024 * 1024)?;
@@ -220,4 +381,90 @@ fn catalog_limits_and_conflicts() -> io::Result<()> {
     std::fs::remove_file(&path)?;
     assert!(result.is_ok());
     Ok(())
+}
+
+#[test]
+fn release_keys_share_bytes_and_reject_conflicts_atomically() -> io::Result<()> {
+    let mut cache = Cache::load(&BTreeMap::new(), None, None)?;
+    let manifest = "registry/manifest.json";
+    let data = b"synthetic release";
+    cache.add_release(vec![
+        (manifest.into(), b"{}".to_vec()),
+        ("a".into(), data.to_vec()),
+        ("b".into(), data.to_vec()),
+    ])?;
+    let alias = "sha256/edf0511bd36c2370ff4f686a1118d25328feb509c01fbb6d556c778031e3baef";
+    for key in ["a", "b"] {
+        assert_eq!(
+            cache.local[key].body.as_ptr(),
+            cache.local[alias].body.as_ptr()
+        );
+    }
+    let remaining = TOTAL - 2 - data.len() * 2;
+    assert_eq!(cache.remaining, remaining);
+    cache.origin_keys.insert("upstream".into());
+    for invalid in [
+        "a",
+        manifest,
+        "sha256/foo",
+        "gtps-v26-1/items.dat",
+        "../x",
+        "upstream",
+        "fresh",
+    ] {
+        assert!(cache
+            .add_release(vec![("fresh".into(), vec![1]), (invalid.into(), vec![2])])
+            .is_err());
+        assert!(!cache.local.contains_key("fresh"));
+        assert_eq!(cache.remaining, remaining);
+    }
+    assert!(cache
+        .add_release(vec![("too-big".into(), vec![0; remaining + 1])])
+        .is_err());
+    for reserved in [
+        "sha256",
+        "sha256/madeup",
+        "registry/manifest.json",
+        "gtps-v26-1/a",
+    ] {
+        assert!(!configurable(reserved));
+        assert!(resolve(&format!("gtps-v26-1/{reserved}")).is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn byte_range_limits() {
+    let tag = header::HeaderValue::from_static("\"test\"");
+    let mut headers = hyper::HeaderMap::new();
+    let mut select = |range: &str, size| {
+        headers.insert(header::RANGE, range.parse().unwrap());
+        requested_range(&headers, &tag, size)
+    };
+    for invalid in [
+        "bytes=-",
+        "bytes=--3",
+        "bytes=1-0",
+        "bytes=0-1,4-5",
+        "bytes=-0",
+        "bytes=10-",
+        "bytes=999999999999999999999999-",
+        "bytes=+2-4",
+        "bytes=4- 6",
+    ] {
+        assert_eq!(select(invalid, 10), Selection::Invalid);
+    }
+    assert_eq!(select("bytes=0-0", 0), Selection::Invalid);
+    assert_eq!(select("bytes=0-0", 1), Selection::Partial(0, 0));
+    assert_eq!(
+        select("bytes=-999999999999999999999999", 10),
+        Selection::Partial(0, 9)
+    );
+    assert_eq!(
+        select("bytes=3-999999999999999999999999", 10),
+        Selection::Partial(3, 9)
+    );
+    assert_eq!(select("items=1-9", 10), Selection::Full);
+    headers.append(header::RANGE, header::HeaderValue::from_static("bytes=0-1"));
+    assert_eq!(requested_range(&headers, &tag, 10), Selection::Invalid);
 }

@@ -47,9 +47,23 @@ for protocol in 1.1 2; do
     test "$("${curl_qa[@]}" --http"$protocol" -f -X POST -o "$tmp/protocol" -w '%{http_version}' "$url")" = "$protocol"
     cmp "$tmp/expected" "$tmp/protocol"
 done
-for version in 1.2 1.3; do
-    "${curl_qa[@]}" --tlsv"$version" --tls-max "$version" -f -X POST "$url" | cmp "$tmp/expected" -
-done
+# macOS SecureTransport curl may reject --tls-max before making a request.
+python3 - "$tmp" "$port" <<'TLS'
+from http.client import HTTPSConnection
+from pathlib import Path
+import sys, ssl
+root = Path(sys.argv[1])
+for v in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+    ctx = ssl.create_default_context(cafile=root / "cert.pem")
+    ctx.minimum_version = ctx.maximum_version = v
+    conn = HTTPSConnection("localhost", int(sys.argv[2]), context=ctx, timeout=8)
+    try:
+        conn.request("POST", "/growtopia/server_data.php", b"")
+        r = conn.getresponse()
+        assert r.status == 200 and r.read() == (root / "expected").read_bytes()
+    finally:
+        conn.close()
+TLS
 curl --noproxy '*' --resolve "nemo.test:$port:127.0.0.1" \
     --cacert "$tmp/sni-cert.pem" --max-time 8 -fsS -X POST \
     "https://nemo.test:$port/growtopia/server_data.php" >"$tmp/sni"

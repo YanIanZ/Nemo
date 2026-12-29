@@ -5,6 +5,8 @@ mod config;
 mod device;
 mod discovery;
 mod origin;
+mod pulse;
+mod stream;
 
 use comfort_security::tls::{AcmeChallengeStore, TlsCertManager};
 use http_body_util::{BodyExt, Full, Limited};
@@ -177,6 +179,25 @@ async fn route(
     cache: Arc<cache::Cache>,
     trace: &mut Option<AuthTrace>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
+    use hyper::body::Body;
+    let timer = pulse::start(request.uri().path());
+    let response = inner_route(request, discovery, gateway, gate, ip, cache, trace).await?;
+    timer.finish(
+        response.status(),
+        response.body().size_hint().exact().unwrap_or(0),
+    );
+    Ok(response)
+}
+
+async fn inner_route(
+    request: Request<Incoming>,
+    discovery: discovery::Discovery,
+    gateway: Option<Arc<auth::Gateway>>,
+    gate: Arc<admission::Admission>,
+    ip: std::net::IpAddr,
+    cache: Arc<cache::Cache>,
+    trace: &mut Option<AuthTrace>,
+) -> Result<Response<Full<Bytes>>, Infallible> {
     let local_peer = ip.is_loopback();
     let Some(ip) = gate.client(ip, request.headers()) else {
         gate.metrics.inc_http_rejected();
@@ -206,6 +227,17 @@ async fn route(
             });
         }
         if let Some(key) = request.uri().path().strip_prefix("/cache/") {
+            if request.extensions().get::<stream::Busy>().is_some() {
+                gate.metrics.inc_http_rejected();
+                let mut busy = reply(StatusCode::SERVICE_UNAVAILABLE, Bytes::new());
+                busy.headers_mut()
+                    .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+                busy.headers_mut().insert(
+                    header::CONNECTION,
+                    header::HeaderValue::from_static("close"),
+                );
+                return Ok(busy);
+            }
             return Ok(cache.get(key, request.headers()).await);
         }
     }
@@ -589,11 +621,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         _ => return Err("usage: nemo [--check-config] CONFIG.json".into()),
     };
     let cfg = config::Config::load(Path::new(path))?;
-    let cache = Arc::new(cache::Cache::load(
+    let mut cache = cache::Cache::load(
         &cfg.cache,
         cfg.cache_origin.as_ref(),
         cfg.items_dat.as_deref(),
-    )?);
+    )?;
+    if let Some(source) = &cfg.registry {
+        cache.add_release(source.delivery(cfg.registry_delta.as_ref())?)?;
+    } else if cfg.registry_delta.is_some() {
+        return Err("registry_delta requires registry".into());
+    }
+    let cache = Arc::new(cache);
     let cfg = Arc::new(cfg);
     let (mut acceptor, expiry) = load_tls(&cfg)?;
     let gate = Arc::new(admission::Admission::new(
@@ -653,7 +691,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 stats.recv().await;
                 #[cfg(not(unix))]
                 std::future::pending::<()>().await;
-            } => gate.report(),
+            } => {
+                gate.report();
+                pulse::report();
+            },
             _ = async {
                 #[cfg(unix)]
                 hup.recv().await;
@@ -747,6 +788,7 @@ impl Edge {
             .max_buf_size(8192)
             .keep_alive(true);
         let count = AtomicUsize::new(0);
+        let downloads = stream::Pool::new();
         let service = service_fn(move |mut request: Request<Incoming>| {
             let started = std::time::Instant::now();
             let observer = gate.clone();
@@ -758,25 +800,36 @@ impl Edge {
             };
             let mut trace = AuthTrace::reserve(&request, &trace_budget);
             let valid = normalize_authority(&mut request);
+            let asset =
+                request.method() == Method::GET && request.uri().path().starts_with("/cache/");
+            let lease = if valid && asset {
+                downloads.reserve()
+            } else {
+                None
+            };
+            if asset && lease.is_none() {
+                request.extensions_mut().insert(stream::Busy);
+            }
             let discovery = discovery.clone();
             let gateway = gateway.clone();
             let cache = cache.clone();
             async move {
-                let work = route(
-                    request,
-                    discovery,
-                    gateway,
-                    observer.clone(),
-                    ip,
-                    cache,
-                    &mut trace,
-                );
-                if !valid {
-                    return Ok(reply(StatusCode::BAD_REQUEST, Bytes::new()));
-                }
-                let mut response = timeout(budget, work)
-                    .await
-                    .unwrap_or_else(|_| Ok(reply(StatusCode::REQUEST_TIMEOUT, Bytes::new())))?;
+                let mut response = if !valid {
+                    reply(StatusCode::BAD_REQUEST, Bytes::new())
+                } else {
+                    let work = route(
+                        request,
+                        discovery,
+                        gateway,
+                        observer.clone(),
+                        ip,
+                        cache,
+                        &mut trace,
+                    );
+                    timeout(budget, work)
+                        .await
+                        .unwrap_or_else(|_| Ok(reply(StatusCode::REQUEST_TIMEOUT, Bytes::new())))?
+                };
                 let elapsed = started.elapsed();
                 observer.observe(elapsed);
                 if let Some(trace) = trace {
@@ -790,7 +843,7 @@ impl Edge {
                         header::HeaderValue::from_static("close"),
                     );
                 }
-                Ok::<_, Infallible>(response)
+                stream::Body::wrap(response, lease).await
             }
         });
         macro_rules! drain {

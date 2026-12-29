@@ -57,3 +57,23 @@ Review shared-network limits and client disclosure before public rollout.
 ## Internal Comfort QA
 
 The internal build requires access to Comfort commit 418e75e. Keep the Git source and lockfile aligned. The branch name does not establish release status.
+
+## Signed delivery boundary
+
+Treat author directories, key parents, deployment pins and state.json as
+trusted administrative inputs. Restrict writes to the publishing user.
+Do not accept arbitrary author paths over HTTP. The CLI requires private
+key file permissions and valid prior history. Ed25519 signs the exact
+manifest bytes and SHA-256 authenticates the catalog and assets under that
+manifest. TLS alone cannot decide which release is current. Pin the release
+independently, including rollback. A compromised signer, writable history
+or malicious administrator requires offline recovery and fresh approval.
+The CLI has no online administrative endpoint or automatic key rotation.
+
+Bounded reads, exact path namespaces and shared byte slices limit resource
+use. Use a disk quota on replica and publication stores. Verify skipped or
+failed updates, monitor Pulse counters and retain the previous trusted pin.
+Inventory and trade permissions remain Kelp decisions. Scripts supplied
+as metadata must never be executed. Upstream filtering and capacity are
+required for volumetric attacks. Release approval requires a dependency
+advisory scan and independent review of deployment changes.

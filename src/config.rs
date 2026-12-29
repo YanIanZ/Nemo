@@ -27,6 +27,8 @@ pub struct Config {
     pub login_host: String,
     pub login_port: Option<std::num::NonZeroU16>,
     pub control_socket: Option<PathBuf>,
+    pub registry_delta: Option<nemo::registry::DeltaPolicy>,
+    pub registry: Option<nemo::registry::Source>,
     pub items_dat: Option<PathBuf>,
     pub cache_origin: Option<Origin>,
     #[serde(default)]
