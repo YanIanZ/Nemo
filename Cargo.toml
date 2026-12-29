@@ -8,6 +8,9 @@ edition = "2021"
 license-file = "LICENSE"
 publish = false
 
+[features]
+qa-native-refresh = []
+
 [dependencies]
 comfort-core = { git = "https://github.com/YanIanZ/Comfort.git", rev = "418e75ed4737acd5c3f8c304ab103724640cbf5a" }
 comfort-security = { git = "https://github.com/YanIanZ/Comfort.git", rev = "418e75ed4737acd5c3f8c304ab103724640cbf5a" }

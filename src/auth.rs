@@ -141,16 +141,94 @@ pub struct Gateway {
     socket: PathBuf,
     worker: tokio::sync::Semaphore,
     authority: String,
+    redirects: std::sync::Mutex<std::collections::HashMap<[u8; 32], std::time::Instant>>,
+}
+
+// Versioned op 5 is logout. Never retry native resume with a legacy frame.
+const NATIVE_RESUME: u8 = 6;
+
+// The native QA client posts newline-separated saved fields. Ignore legacy passwords.
+fn native_fields(body: &[u8]) -> Option<(&str, &str)> {
+    let mut name = None;
+    let mut grant = None;
+    let text = std::str::from_utf8(body).ok()?;
+    for line in text.strip_suffix('\0').unwrap_or(text).lines() {
+        let Some((key, value)) = line.split_once('|') else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("tankIDName") && name.replace(value).is_some() {
+            return None;
+        }
+        if key.eq_ignore_ascii_case("tankIDPass") && grant.replace(value).is_some() {
+            return None;
+        }
+    }
+    let name = name?;
+    let grant = grant?.strip_prefix("K1.")?;
+    ((3..=20).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric())
+        && grant.starts_with("cf1.")
+        && cookie_safe(grant))
+    .then_some((name, grant))
 }
 
 impl Gateway {
+    pub async fn native_resume(
+        &self,
+        body: &[u8],
+        ip: std::net::IpAddr,
+        form: Option<&str>,
+    ) -> Result<Option<String>, StatusCode> {
+        let Some((name, grant)) = native_fields(body) else {
+            return Ok(None);
+        };
+        let key = form
+            .map(str::to_owned)
+            .unwrap_or_else(|| rand::random::<u128>().to_string());
+        self.devices.dashboard(&key, body);
+        self.devices.check(ip, &key, false)?;
+        let _permit = self
+            .worker
+            .try_acquire()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        match self
+            .operation(NATIVE_RESUME, name.as_bytes(), grant.as_bytes())
+            .await
+        {
+            Ok(result) if cookie_safe(&result.ticket) => Ok(Some(result.ticket)),
+            Ok(_) => Err(StatusCode::BAD_GATEWAY),
+            Err(StatusCode::UNAUTHORIZED) => Ok(None),
+            Err(status) => Err(status),
+        }
+    }
+
     pub fn new(socket: PathBuf, authority: String) -> Self {
         Self {
             socket,
             worker: tokio::sync::Semaphore::new(1),
             devices: crate::device::Guard::new(),
             authority,
+            redirects: Default::default(),
         }
+    }
+
+    // A WebKit redirect can lose its entity headers or body. Bind a single
+    // continuation to the existing session, never to a shared loopback IP.
+    pub fn native_redirect(&self, cookie: &str, begin: bool) -> bool {
+        use sha2::{Digest, Sha256};
+        let key: [u8; 32] = Sha256::digest(cookie.as_bytes()).into();
+        let Ok(mut pending) = self.redirects.lock() else {
+            return false;
+        };
+        pending.retain(|_, t| t.elapsed() < std::time::Duration::from_secs(10));
+        if !begin {
+            return pending.remove(&key).is_some();
+        }
+        if pending.len() >= 64 && !pending.contains_key(&key) {
+            return false;
+        }
+        pending.insert(key, std::time::Instant::now());
+        true
     }
 
     pub fn accepts(&self, headers: &hyper::HeaderMap, check_origin: bool) -> bool {
@@ -288,6 +366,7 @@ impl Gateway {
     }
 
     pub async fn logout(&self, token: &str) -> Result<(), StatusCode> {
+        self.native_redirect(token, false);
         let _permit = self
             .worker
             .try_acquire()

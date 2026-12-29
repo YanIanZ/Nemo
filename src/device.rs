@@ -47,27 +47,52 @@ impl Guard {
     }
 
     fn claims(&self, body: &[u8]) -> Vec<Tag> {
-        let mut tags = Vec::new();
+        // At most one independent budget per field. Duplicate aliases cannot
+        // crowd out the other fields. Never tag passwords, tokens or accounts.
+        let mut tags = [None; 5];
         let mut add = |name: &str, value: &str| {
-            let kind = match name.to_ascii_lowercase().as_str() {
-                "device_id" | "deviceid" => 1,
-                "hwid" => 2,
+            let index = match name.trim().to_ascii_lowercase().as_str() {
+                "device_id" | "deviceid" | "device-id" => 0,
+                "hwid" | "hardwareid" | "hardware_id" | "hardware-id" => 1,
+                "fingerprint" | "device_fingerprint" | "devicefingerprint"
+                | "device-fingerprint" => 2,
+                "rid" => 3,
+                "wk" => 4,
                 _ => return,
             };
-            if !(8..=128).contains(&value.len())
+            let value = value.trim();
+            if tags[index].is_some()
+                || !(8..=128).contains(&value.len())
                 || !value
                     .bytes()
                     .all(|c| c.is_ascii_alphanumeric() || b"-_:.".contains(&c))
-                || !value
-                    .bytes()
-                    .any(|b| b.is_ascii_alphanumeric() && b != b'0')
             {
                 return;
             }
-            let tag = self.tag(kind, value.to_ascii_lowercase().as_bytes());
-            if tags.len() < 4 && !tags.contains(&tag) {
-                tags.push(tag);
+            let normalized: Vec<u8> = value
+                .bytes()
+                .filter(u8::is_ascii_alphanumeric)
+                .map(|b| b.to_ascii_lowercase())
+                .collect();
+            if normalized.len() < 8
+                || normalized.iter().all(|b| *b == normalized[0])
+                || matches!(
+                    normalized.as_slice(),
+                    b"undefined"
+                        | b"notavailable"
+                        | b"unavailable"
+                        | b"unknownid"
+                        | b"placeholder"
+                        | b"notprovided"
+                        | b"notfound"
+                        | b"12345678"
+                        | b"0123456789"
+                        | b"1234567890"
+                )
+            {
+                return;
             }
+            tags[index] = Some(self.tag(10 + index as u8, &normalized));
         };
         let mut lines = |text: &str| {
             for line in text.trim_end_matches('\0').lines() {
@@ -89,7 +114,7 @@ impl Guard {
         for (k, v) in form_urlencoded::parse(body) {
             add(&k, &v);
         }
-        tags
+        tags.into_iter().flatten().collect()
     }
 
     pub fn dashboard(&self, form: &str, body: &[u8]) {
@@ -98,12 +123,13 @@ impl Guard {
             return;
         }
         let now = self.start.elapsed().as_secs();
-        let mut state = self.state.lock().expect("device state");
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
         state.sweep(now);
-        if state.forms.len() < CAPACITY {
-            state
-                .forms
-                .insert(self.tag(3, form.as_bytes()), (now + WINDOW, claims));
+        let key = self.tag(3, form.as_bytes());
+        if state.forms.len() < CAPACITY || state.forms.contains_key(&key) {
+            state.forms.insert(key, (now + WINDOW, claims));
         }
     }
 
@@ -184,6 +210,36 @@ mod tests {
             .claims(b"tankIDPass|FixtureA\nusername|FixtureA\nhwid|00000000\ndevice_id|short")
             .is_empty());
         assert_ne!(Guard::new().claims(b"device_id|FixtureA")[0], expected[0]);
+    }
+
+    #[test]
+    fn aliases_are_independent_and_placeholders_ignored() {
+        let guard = Guard::new();
+        let five = guard.claims(b"device-id|ABCDEF12\nhardware_ID|ABCDEF12\nDEVICE_FINGERPRINT|abcdef12\nRID|ABCDEF12\nWK|ABCDEF12");
+        assert_eq!(five.len(), 5);
+        for (i, tag) in five.iter().enumerate() {
+            assert!(!five[..i].contains(tag));
+        }
+        assert_eq!(guard.claims(b"wk=abcdef12&rid=ab-cd-ef-12&hwid=AbCDef12&deviceId=abcdef12&device_id=changed99&fingerprint=ab%3Acd%3Aef%3A12"), five);
+        assert!(guard.claims(b"rid|0000-0000\nwk|NONE0\nhwid|FFFFFFFFFFFF\nfingerprint|undefined\ndevice_id|not_available\nIP|203.0.113.7").is_empty());
+    }
+
+    #[test]
+    fn changing_claims_cannot_reset_the_peer_budget() {
+        let guard = Guard::new();
+        let ip = "192.0.2.8".parse().unwrap();
+        for i in 0..12 {
+            let form = format!("guest{i}");
+            guard.dashboard(
+                &form,
+                format!("fingerprint|Spoofed{i}\nip|192.0.2.{i}").as_bytes(),
+            );
+            guard.check_at(ip, &form, true, 0).unwrap();
+        }
+        assert_eq!(
+            guard.check_at(ip, "fresh", true, 1),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
     }
 
     #[test]

@@ -109,9 +109,52 @@ fn clear_saved_session(mut response: Response<Full<Bytes>>) -> Response<Full<Byt
     response
 }
 
+// A validation URL is consumed as a ticket by the native WebView.
+// Navigate to a fresh GET instead of rendering an error document there.
+fn native_sign_in() -> Response<Full<Bytes>> {
+    let mut response = reply(StatusCode::SEE_OTHER, Bytes::new());
+    response.headers_mut().insert(
+        header::LOCATION,
+        header::HeaderValue::from_static("/player/login/dashboard"),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    clear_saved_session(response)
+}
+
 fn auth_budget() -> Duration {
     // Body read, registration, login and a small response margin.
     REQUEST_TIMEOUT + 2 * auth::CONTROL_TIMEOUT + Duration::from_secs(1)
+}
+
+fn refresh_form(body: &[u8]) -> bool {
+    if refresh_fields(body) {
+        return true;
+    }
+    // Legacy WebKit sometimes encodes the whole form as one key.
+    let mut fields = form_urlencoded::parse(body);
+    let Some((key, value)) = fields.next() else {
+        return false;
+    };
+    value.is_empty() && fields.next().is_none() && refresh_fields(key.as_bytes())
+}
+
+fn refresh_fields(body: &[u8]) -> bool {
+    let mut token = false;
+    let mut client = false;
+    for (key, value) in form_urlencoded::parse(body) {
+        if value.is_empty() {
+            return false;
+        }
+        match key.as_ref() {
+            "refreshToken" if !token => token = true,
+            "clientData" if !client => client = true,
+            _ => return false,
+        }
+    }
+    token && client
 }
 
 fn is_auth_post(request: &Request<Incoming>) -> bool {
@@ -121,6 +164,7 @@ fn is_auth_post(request: &Request<Incoming>) -> bool {
             "/player/growid/login/validate"
                 | "/player/growid/validate/checktoken"
                 | "/player/logout"
+                | "/player/login/dashboard"
         )
 }
 
@@ -133,6 +177,7 @@ async fn route(
     cache: Arc<cache::Cache>,
     trace: &mut Option<AuthTrace>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
+    let local_peer = ip.is_loopback();
     let Some(ip) = gate.client(ip, request.headers()) else {
         gate.metrics.inc_http_rejected();
         return Ok(reply(StatusCode::BAD_REQUEST, Bytes::new()));
@@ -164,14 +209,54 @@ async fn route(
             return Ok(cache.get(key, request.headers()).await);
         }
     }
-    if request.uri().path().starts_with("/player/")
-        && gateway
+    let dashboard = request.uri().path() == "/player/login/dashboard";
+    let native_origin = request.headers().get_all(header::ORIGIN).iter().count() == 1
+        && request
+            .headers()
+            .get(header::ORIGIN)
+            .is_some_and(|value| value == "null")
+        && request
+            .headers()
+            .get("sec-fetch-site")
+            .is_none_or(|v| v == "none" || v == "same-origin");
+    // WebKit may serialize the origin as null on the native POST redirect.
+    // Never apply this exception to password or registration forms.
+    let no_type = !request.headers().contains_key(header::CONTENT_TYPE);
+    let local_webview = local_peer
+        && ip.is_loopback()
+        && request
+            .headers()
+            .get("sec-fetch-site")
+            .is_some_and(|v| v == "none")
+        && request
+            .headers()
+            .get_all(header::CONTENT_TYPE)
+            .iter()
+            .count()
+            <= 1
+        && native_origin
+        && request.method() == Method::POST
+        && request.headers().get_all("sec-fetch-site").iter().count() <= 1
+        && !request.headers().contains_key(header::REFERER);
+    let native_post = cfg!(feature = "qa-native-refresh") && local_webview;
+    let has_origin = request.headers().contains_key(header::ORIGIN);
+    let native_refresh =
+        native_post && request.uri().path() == "/player/growid/validate/checktoken";
+    let native_start = native_post && request.uri().path() == "/player/growid/checktoken";
+    let native_allowed = native_origin
+        || gateway
             .as_ref()
-            .is_some_and(|g| !g.accepts(request.headers(), login))
+            .is_some_and(|g| g.accepts(request.headers(), true));
+    if request.uri().path().starts_with("/player/")
+        && gateway.as_ref().is_some_and(|g| {
+            !g.accepts(
+                request.headers(),
+                login && !(dashboard && native_origin) && !native_refresh,
+            )
+        })
     {
         return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
     }
-    let has_origin = request.headers().contains_key(header::ORIGIN);
     let form_cookie = auth::form_cookie(request.headers()).map(str::to_owned);
     let discovery_reply = (request.method() == Method::POST
         && request.uri().path() == "/growtopia/server_data.php")
@@ -219,6 +304,31 @@ async fn route(
     if let Some(response) = discovery_reply {
         return Ok(response);
     }
+    let valid_form =
+        (native_start || native_refresh) && (no_type || content_type_ok) && refresh_form(&body);
+    let pending = |begin| {
+        gateway
+            .as_ref()
+            .zip(saved.as_deref())
+            .is_some_and(|(g, cookie)| g.native_redirect(cookie, begin))
+    };
+    if native_start && saved.is_none() {
+        return Ok(native_sign_in());
+    }
+    if native_start && valid_form && saved.is_some() && !pending(true) {
+        return Ok(html(
+            StatusCode::SERVICE_UNAVAILABLE,
+            r#"{"status":"error","message":"Please retry."}"#,
+        ));
+    }
+    if native_refresh
+        && !((valid_form || (body.is_empty() && (no_type || content_type_ok))) && pending(false))
+    {
+        if saved.is_none() {
+            return Ok(native_sign_in());
+        }
+        return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
+    }
     let response = match (&method, path.as_str()) {
         (_, "/growtopia/server_data.php") => {
             let mut response = reply(StatusCode::METHOD_NOT_ALLOWED, Bytes::new());
@@ -246,7 +356,44 @@ async fn route(
             clear_saved_session(reply(status, Bytes::new()))
         }
         (&Method::GET | &Method::POST, "/player/login/dashboard") => match gateway {
-            Some(gateway) => gateway.dashboard(saved.is_some(), form_cookie.as_deref(), &body),
+            // Logout on macOS is local. The next Play posts a dashboard
+            // without a native grant instead of the normal checktoken flow.
+            Some(g) if native_post && no_type && !auth::native_field_pair(&body) => {
+                if let Some(session) = saved.as_deref() {
+                    match g.logout(session).await {
+                        Ok(()) | Err(StatusCode::UNAUTHORIZED) => (),
+                        Err(status) => {
+                            return Ok(clear_saved_session(html(
+                                status,
+                                "Session service unavailable.",
+                            )))
+                        }
+                    }
+                }
+                clear_saved_session(g.dashboard(false, None, &body))
+            }
+            Some(g)
+                if method == Method::POST
+                    && saved.is_none()
+                    && native_allowed
+                    && content_type_ok =>
+            {
+                match g.native_resume(&body, ip, form_cookie.as_deref()).await {
+                    Ok(Some(browser)) => {
+                        let mut page = g.dashboard(true, form_cookie.as_deref(), &body);
+                        page.headers_mut()
+                            .append(header::SET_COOKIE, session_cookie(Some(&browser)));
+                        page
+                    }
+                    Ok(None) => g.dashboard(false, form_cookie.as_deref(), &body),
+                    Err(status) => html(status, "Login unavailable."),
+                }
+            }
+            Some(g) => g.dashboard(
+                saved.is_some() && method == Method::GET,
+                form_cookie.as_deref(),
+                &body,
+            ),
             None => html(StatusCode::SERVICE_UNAVAILABLE, "Login unavailable."),
         },
         (&Method::POST, "/player/growid/login/validate") => match gateway {
@@ -298,6 +445,7 @@ async fn route(
                 .await
             {
                 Ok(result) => authenticated(result),
+                Err(StatusCode::UNAUTHORIZED) if native_refresh => native_sign_in(),
                 Err(StatusCode::UNAUTHORIZED) => clear_saved_session(html(
                     StatusCode::OK,
                     r#"{"status":"error","message":"Sign in again."}"#,

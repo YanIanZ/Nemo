@@ -50,3 +50,26 @@ With the stock client connected in slot 0, the independent ENet regression
 joined the same loopback instance in slot 1 on protocol 230, received the
 catalog and map, disconnected, failed replay, and completed subsequent fresh
 and saved logins. This covers simultaneous admission and slot reuse only.
+
+### Internal macOS logout and device limits
+
+Build with `cargo build --locked --features qa-native-refresh`. A local
+WebKit dashboard POST after Logout (null Origin, Sec-Fetch-Site none,
+no Referer, no media type, no native field pair) requests manual login.
+Nemo sends v1 operation 5 with the saved cookie, clears it and rotates the
+form token. The client gives no logout callback at click time. Revocation
+occurs on the next matching POST. Normal checktoken uses a ten-second
+one-use continuation. Missing or stale cookies return to the login page.
+Keep this compatibility option confined to loopback.
+
+Network and form limits also consider supplied device_id, HWID, fingerprint,
+RID and WK. These are optional untrusted claims. Per-process HMAC tags
+avoid persisting raw identifiers. Counts use IPv4 or IPv6 /64 plus each
+tag. Registration budgets are 12 per network and 3 per form or device
+in 600 seconds. Login budgets are 60 and 12 per minute respectively.
+Only configured trusted proxies can provide a forwarded IP. Loopback
+clients share an IP budget. These limits cannot prove hardware identity.
+
+Run `python3 -B tests/native_logout.py KELP_TARGET NEMO_BINARY` using
+disposable accounts and the paired ENet helper. The test checks manual
+login, rejection of the old session, another account and device limits.
