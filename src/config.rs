@@ -41,26 +41,40 @@ impl DeploymentMode {
 #[serde(default, deny_unknown_fields)]
 pub struct RuntimeLimits {
     pub max_connections: usize,
+    pub max_connections_per_ip: usize,
+    pub max_concurrent_downloads: usize,
+    pub max_downloads_per_connection: usize,
     pub handshake_timeout_ms: u64,
     pub request_timeout_ms: u64,
     pub connection_idle_secs: u64,
     pub http1_max_requests: usize,
     pub http2_max_streams: u32,
+    pub max_headers: usize,
     pub max_header_bytes: usize,
+    pub max_uri_bytes: usize,
     pub max_post_bytes: usize,
+    pub abuse_strike_threshold: u32,
+    pub cooldown_ms: u64,
 }
 
 impl Default for RuntimeLimits {
     fn default() -> Self {
         Self {
             max_connections: 64,
+            max_connections_per_ip: 32,
+            max_concurrent_downloads: 16,
+            max_downloads_per_connection: 2,
             handshake_timeout_ms: 3_000,
             request_timeout_ms: 5_000,
             connection_idle_secs: 15,
             http1_max_requests: 16,
             http2_max_streams: 8,
+            max_headers: 64,
             max_header_bytes: 8_192,
+            max_uri_bytes: 1_024,
             max_post_bytes: 4_096,
+            abuse_strike_threshold: 64,
+            cooldown_ms: 10_000,
         }
     }
 }
@@ -68,13 +82,22 @@ impl Default for RuntimeLimits {
 impl RuntimeLimits {
     pub fn valid(&self) -> bool {
         (1..=10_000).contains(&self.max_connections)
+            && (1..=10_000).contains(&self.max_connections_per_ip)
+            && self.max_connections_per_ip <= self.max_connections
+            && (1..=1_024).contains(&self.max_concurrent_downloads)
+            && (1..=32).contains(&self.max_downloads_per_connection)
+            && self.max_downloads_per_connection <= self.max_concurrent_downloads
             && (250..=30_000).contains(&self.handshake_timeout_ms)
             && (500..=60_000).contains(&self.request_timeout_ms)
             && (1..=300).contains(&self.connection_idle_secs)
             && (1..=1_024).contains(&self.http1_max_requests)
             && (1..=256).contains(&self.http2_max_streams)
+            && (8..=256).contains(&self.max_headers)
             && (1_024..=65_536).contains(&self.max_header_bytes)
+            && (128..=4_096).contains(&self.max_uri_bytes)
             && (512..=65_536).contains(&self.max_post_bytes)
+            && (8..=10_000).contains(&self.abuse_strike_threshold)
+            && (1_000..=600_000).contains(&self.cooldown_ms)
     }
 }
 

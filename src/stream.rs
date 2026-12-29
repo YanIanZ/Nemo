@@ -1,4 +1,4 @@
-//! A download retains both slots until Hyper releases the last queued slice.
+//! A download retains both per-connection and process-wide slots until Hyper releases the last queued slice.
 use http_body_util::{BodyExt, Full};
 use hyper::{
     body::{Body as HttpBody, Bytes, Frame, SizeHint},
@@ -10,33 +10,63 @@ use std::{
     sync::Arc,
     task::{Context, Poll},
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const CHUNK: usize = 16 * 1024;
-const PER_CONNECTION: usize = 2;
-static DOWNLOADS: Semaphore = Semaphore::const_new(16);
 
 #[derive(Clone, Copy)]
 pub struct Busy;
 
-pub struct Pool(Arc<Semaphore>);
+#[derive(Clone)]
+pub struct GlobalPool {
+    process: Arc<Semaphore>,
+    per_connection: usize,
+}
 
-impl Pool {
-    pub fn new() -> Self {
-        Self(Arc::new(Semaphore::new(PER_CONNECTION)))
+impl Default for GlobalPool {
+    fn default() -> Self {
+        Self::new(16, 2)
+    }
+}
+
+impl GlobalPool {
+    pub fn new(max_process: usize, per_connection: usize) -> Self {
+        Self {
+            process: Arc::new(Semaphore::new(max_process.max(1))),
+            per_connection: per_connection.max(1),
+        }
     }
 
+    pub fn connection(&self) -> Pool {
+        Pool {
+            connection: Arc::new(Semaphore::new(self.per_connection)),
+            process: self.process.clone(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn available_permits(&self) -> usize {
+        self.process.available_permits()
+    }
+}
+
+pub struct Pool {
+    connection: Arc<Semaphore>,
+    process: Arc<Semaphore>,
+}
+
+impl Pool {
     pub fn reserve(&self) -> Option<Lease> {
         Some(Lease {
-            _connection: self.0.clone().try_acquire_owned().ok()?,
-            _process: DOWNLOADS.try_acquire().ok()?,
+            _connection: self.connection.clone().try_acquire_owned().ok()?,
+            _process: self.process.clone().try_acquire_owned().ok()?,
         })
     }
 }
 
 pub struct Lease {
     _connection: OwnedSemaphorePermit,
-    _process: SemaphorePermit<'static>,
+    _process: OwnedSemaphorePermit,
 }
 
 struct Snapshot {
@@ -114,10 +144,12 @@ mod tests {
 
     #[tokio::test]
     async fn queued_slices_retain_slots_until_drop() {
-        let pool = Pool::new();
+        let global = GlobalPool::default();
+        let pool = global.connection();
         let lease = pool.reserve().unwrap();
         let _other = pool.reserve().unwrap();
         assert!(pool.reserve().is_none());
+        assert_eq!(global.available_permits(), 14);
         let data = Bytes::from(vec![5; CHUNK + 1]);
         let mut body = Body::wrap(Response::new(Full::new(data.clone())), Some(lease))
             .await
@@ -139,7 +171,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_body_returns_capacity() {
-        let pool = Pool::new();
+        let global = GlobalPool::default();
+        let pool = global.connection();
         let _other = pool.reserve().unwrap();
         let response = Body::wrap(
             Response::new(Full::new(Bytes::from_static(b"data"))),

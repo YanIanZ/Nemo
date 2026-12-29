@@ -231,11 +231,23 @@ impl Edge {
         let limits = self.limits;
         let local_peer = ip.is_loopback();
         let Some(ip) = gate.client(ip, request.headers()) else {
+            gate.record_strike(ip);
             gate.metrics.inc_http_rejected();
             return Ok(reply(StatusCode::BAD_REQUEST, Bytes::new()));
         };
+        if let Err(status) = gate.validate_hygiene(&request) {
+            gate.record_strike(ip);
+            gate.metrics.inc_http_rejected();
+            let mut response = reply(status, Bytes::new());
+            response.headers_mut().insert(
+                header::CONNECTION,
+                header::HeaderValue::from_static("close"),
+            );
+            return Ok(response);
+        }
         let login = is_auth_post(&request);
-        if let Err(error) = gate.request(ip, login) {
+        let class = admission::RouteClass::classify(request.method(), request.uri().path());
+        if let Err(error) = gate.request(ip, class) {
             gate.metrics.record_error(error.kind());
             gate.metrics.inc_http_rejected();
             let mut response = reply(
@@ -526,6 +538,12 @@ impl Edge {
             },
             (&Method::POST, "/player/growid/login/validate") => match gateway {
                 Some(gateway) if content_type_ok => {
+                    if form_urlencoded::parse(&body).any(|(k, v)| k == "type" && v == "reg") {
+                        if let Err(status) = gate.check_registration(ip) {
+                            gate.metrics.inc_http_rejected();
+                            return Ok(html(status, "Too many attempts. Please try again later."));
+                        }
+                    }
                     match gateway
                         .login(&body, saved.as_deref(), form_cookie.as_deref(), ip, None)
                         .await
@@ -682,9 +700,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let mut acceptor = loaded_tls.acceptor;
     let mut tls_generation = 1u64;
     let gate = Arc::new(admission::Admission::new(
+        cfg.deployment_mode,
         &cfg.login_budget,
         &cfg.trusted_proxies,
-        cfg.limits.max_connections,
+        cfg.limits,
     )?);
     if check {
         cfg.discovery.build(cfg.game, &cfg.login_host)?;
@@ -745,6 +764,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     tokio::pin!(shutdown);
     let mut accepted = 0u64;
     let limits = cfg.limits;
+    let global_downloads = stream::GlobalPool::new(
+        limits.max_concurrent_downloads,
+        limits.max_downloads_per_connection,
+    );
     let handshake_timeout = Duration::from_millis(limits.handshake_timeout_ms);
     loop {
         tokio::select! {
@@ -788,7 +811,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             incoming = listener.accept(), if tasks.len() < limits.max_connections => {
                 let (tcp, peer) = incoming?;
-                if !gate.connect(peer.ip(), tasks.len()) { continue; }
+                let Some(conn_lease) = gate.connect(peer.ip(), tasks.len()) else { continue; };
                 gate.metrics.set_active_connections(tasks.len() as u64 + 1);
                 let gate = gate.clone();
                 let mut stopping = stop.subscribe();
@@ -798,7 +821,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 let discovery = discovery.clone();
                 let gateway = gateway.clone();
                 let trace_budget = trace_budget.clone();
+                let downloads = global_downloads.clone();
                 tasks.spawn(async move {
+                    let _conn_lease = conn_lease;
                     let tls = tokio::select! {
                         _ = stopping.changed() => return,
                         result = timeout(handshake_timeout, acceptor.accept(tcp)) => match result {
@@ -806,7 +831,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                             _ => { gate.metrics.record_error(comfort_core::ErrorKind::Tls); return; }
                         }
                     };
-                    let edge = Edge { discovery, gateway, trace_budget, gate, cache, limits };
+                    let edge = Edge { discovery, gateway, trace_budget, gate, cache, limits, downloads };
                     edge.serve(tls, peer.ip(), stopping).await;
                 });
             }
@@ -833,6 +858,7 @@ struct Edge {
     gate: Arc<admission::Admission>,
     cache: Arc<cache::Cache>,
     limits: config::RuntimeLimits,
+    downloads: stream::GlobalPool,
 }
 
 impl Edge {
@@ -852,7 +878,7 @@ impl Edge {
             .max_buf_size(limits.max_header_bytes.max(8192))
             .keep_alive(true);
         let count = AtomicUsize::new(0);
-        let downloads = stream::Pool::new();
+        let downloads = self.downloads.connection();
         let max_req = limits.http1_max_requests.saturating_sub(1);
         let edge = Arc::new(self);
         let service = service_fn(move |mut request: Request<Incoming>| {
