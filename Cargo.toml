@@ -9,7 +9,7 @@ license-file = "LICENSE"
 publish = false
 
 [dependencies]
-comfort-security = { git = "https://github.com/YanIanZ/Comfort.git", rev = "1792ba9da7a2272ca5f1b455194c168d6529ed8c" }
+comfort-security = { git = "https://github.com/YanIanZ/Comfort.git", rev = "1c00bbb3b4d3ccb99c190322af37a8a7ef8ff612" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
