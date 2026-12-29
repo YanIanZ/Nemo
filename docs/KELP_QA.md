@@ -61,14 +61,14 @@ Run from the Nemo checkout with Rust, Python 3, a C compiler, Bash, OpenSSL,
 ripgrep and curl with HTTP/2 and TLS 1.3. On macOS put Homebrew curl first
 if the system curl lacks TLS 1.3. The paired runner generates temporary
 accounts, certificates and synthetic items. Use a clean Kelp checkout
-at `38b146ba595fb10a05ec361381d9799045cfc240` and set K to its path.
+at `7b92bf4613d821714baa322f3e79c879b2812970` and set K to its path.
 All generated Kelp build files below go into the Nemo target directory.
 
 ```bash
 set -e
 K="$(cd ../Kelp-next && pwd)"
 T="$PWD/target/paired"
-test "$(git -C "$K" rev-parse HEAD)" = 38b146ba595fb10a05ec361381d9799045cfc240
+test "$(git -C "$K" rev-parse HEAD)" = 7b92bf4613d821714baa322f3e79c879b2812970
 mkdir -p "$T"
 (cd "$K" && bash tools/fetch_enet.sh "$T/enet" &&
   bash tools/build_transport.sh "$T/enet" "$T/transport" &&
