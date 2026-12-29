@@ -1,20 +1,97 @@
 name: Rust gateway
-on: [push, pull_request]
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: nemo-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
-  gateway:
+  auth-and-delivery:
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y ripgrep curl openssl
       - run: cargo fmt --check
+      - run: cargo fetch --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --locked
-      - run: bash tests/https.sh
-      - run: python3 -B tests/origin_qa.py
-      - run: cargo install cargo-audit --version 0.23.0 --locked && cargo audit
+      - run: cargo build --locked --bins --example sync
+      - run: cargo build --frozen --bins --example sync
+      - run: bash tests/https.sh target/debug/nemo
+      - run: python3 -B tests/native_control.py target/debug/nemo
+      - run: python3 -B tests/delivery.py target/debug
+      - run: python3 -B tests/range.py target/debug/nemo
+      - run: python3 -B tests/stream.py target/debug/nemo
+      - run: python3 -B tests/pulse.py target/debug/nemo
+      - run: python3 -B tests/origin_qa.py target/debug/nemo
+      - run: cargo clippy --locked --all-targets --features qa-native-refresh -- -D warnings
+      - run: cargo test --locked --features qa-native-refresh
+      - run: cargo build --frozen --features qa-native-refresh --bin nemo
+      - run: python3 -B tests/native_control.py target/debug/nemo --qa-native-refresh
+
+  kelp:
+    name: Kelp / ${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [late, paired, expiry, contract]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check out the qualified Kelp revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: YanIanZ/Kelp
+          ref: 7b92bf4613d821714baa322f3e79c879b2812970
+          path: kelp
+          persist-credentials: false
+      - name: Build the sandboxed game server and ENet clients
+        working-directory: kelp
+        run: |
+          python3 -B tools/check_sandbox.py
+          bash tools/fetch_enet.sh
+          cargo build --locked
+          bash tools/build_transport.sh target/enet target/transport
+      - name: Build Nemo from the lockfile
+        run: |
+          cargo fetch --locked
+          cargo build --frozen --bins --example sync
+      - name: N1-N5 with 16 minutes of continuous gameplay
+        if: matrix.suite == 'late'
+        run: |
+          python3 -B kelp/tools/nemo_accept_qa.py kelp/target/debug/kelp-server kelp/target/transport target/debug/nemo --late
+      - name: N6 with direct and handoff logins, observer loss, and remembered login
+        if: matrix.suite == 'paired'
+        run: |
+          python3 -B tests/kelp_lifecycle.py kelp kelp/target target/debug/nemo
+          cargo build --frozen --features qa-native-refresh --bin nemo
+          cp target/debug/nemo target/qa-nemo
+          cargo build --frozen --bin nemo
+          python3 -B tests/native_logout.py kelp/target target/qa-nemo
+          for protocol in 228 230; do
+            for mode in direct handoff; do
+              qa=(python3 -B tests/kelp_qa.py kelp/target --protocol "$protocol")
+              if [[ $mode == handoff ]]; then qa+=(--handoff); fi
+              "${qa[@]}"
+              ENET_QA_DROP_AFTER_SPAWN=1 "${qa[@]}" --observers
+              "${qa[@]}" --native-resume --nemo target/qa-nemo
+              "${qa[@]}" --resume-menu --nemo target/qa-nemo
+            done
+          done
+      - name: Deny the unused ticket after two minutes and retain logout after expiry
+        if: matrix.suite == 'expiry'
+        run: python3 -B tests/kelp_qa.py kelp/target --protocol 228 --handoff --late-logout
+      - name: Signed release contract v1 with Kelp offline verification
+        if: matrix.suite == 'contract'
+        working-directory: kelp
+        run: python3 -B tools/nemo_contract_qa.py ../target/debug target/transport

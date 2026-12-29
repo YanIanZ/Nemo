@@ -27,6 +27,19 @@ path = Path(sys.argv[1])
 PY
 bin=${1:-target/debug/nemo}
 "$bin" --check-config "$tmp/nemo.json" | rg -q '"event":"config_valid"'
+# No unauthenticated external mode, even for private game addresses.
+python3 - "$tmp" "$bin" <<'PY'
+import json, subprocess, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+base = json.loads((root / "nemo.json").read_text())
+for change in (dict(listen="0.0.0.0:443"), dict(game="10.8.0.1:17091"),
+               dict(game="192.0.2.1:17091"), dict(trusted_proxies=["192.0.2.1"])):
+    candidate = root / "external.json"
+    candidate.write_text(json.dumps({**base, **change}))
+    result = subprocess.run([sys.argv[2], "--check-config", candidate], capture_output=True, timeout=5)
+    assert result.returncode != 0 and b"invalid QA endpoint configuration" in result.stderr
+PY
 chmod 644 "$tmp/key.pem"
 if "$bin" --check-config "$tmp/nemo.json" >/dev/null 2>&1; then exit 1; fi
 chmod 600 "$tmp/key.pem"
@@ -51,8 +64,14 @@ done
 python3 - "$tmp" "$port" <<'TLS'
 from http.client import HTTPSConnection
 from pathlib import Path
-import sys, ssl
+import socket, sys, ssl
 root = Path(sys.argv[1])
+with socket.create_connection(("127.0.0.1", int(sys.argv[2])), timeout=5) as plain:
+    plain.sendall(b"GET /player/login/dashboard HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    try:
+        assert not plain.recv(1024).startswith(b"HTTP/")
+    except ConnectionResetError:
+        pass
 for v in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
     ctx = ssl.create_default_context(cafile=root / "cert.pem")
     ctx.minimum_version = ctx.maximum_version = v

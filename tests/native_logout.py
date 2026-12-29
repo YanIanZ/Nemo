@@ -60,7 +60,7 @@ def run(tmp, target, nemo):
                 content, cookies = post("/player/growid/login/validate", data,
                                         {**form, "Cookie":"__Host-nemo_form="+csrf})
                 assert json.loads(content)["status"] == "success"
-                return next(c.split(";")[0] for c in cookies if c.startswith("__Host-nemo_session="))
+                return next(c.split(";")[0] for c in cookies if c.startswith("__Host-nemo_session-"))
             first = register("FirstTester", manual())
             post(dashboard, b"", {"Cookie":first, "Origin":"https://other.test"}, 403)
             csrf = manual(first)

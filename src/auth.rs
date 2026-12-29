@@ -37,24 +37,86 @@ fn cookie_safe(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte))
 }
 
-pub fn saved_session(headers: &hyper::HeaderMap) -> Option<&str> {
-    cookie(headers, "__Host-nemo_session=")
+pub fn saved_session(headers: &hyper::HeaderMap) -> Result<Option<&str>, StatusCode> {
+    credentials(headers).map(|c| c.saved)
 }
 
 pub fn form_cookie(headers: &hyper::HeaderMap) -> Option<&str> {
     cookie(headers, "__Host-nemo_form=")
+        .ok()
+        .flatten()
         .filter(|s| s.len() == 48 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
-fn cookie<'a>(headers: &'a hyper::HeaderMap, prefix: &str) -> Option<&'a str> {
-    let mut tokens = headers
-        .get_all(hyper::header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|entry| entry.trim().strip_prefix(prefix));
-    let token = tokens.next().filter(|value| cookie_safe(value))?;
-    tokens.next().is_none().then_some(token)
+// Both names share a random suffix. A delayed deletion can therefore
+// only affect the generation that sent the request. Accept legacy names
+// during upgrades, but never combine generations.
+#[derive(Default)]
+pub struct Credentials<'a> {
+    pub suffix: &'a str,
+    pub saved: Option<&'a str>,
+    pub handle: Option<&'a str>,
+}
+
+pub fn credentials(headers: &hyper::HeaderMap) -> Result<Credentials<'_>, StatusCode> {
+    let mut result = Credentials::default();
+    for item in pairs(headers) {
+        let item = item?;
+        let (name, value) = item.split_once('=').unwrap_or((item, ""));
+        let (suffix, slot) = if let Some(s) = name.strip_prefix(SESSION_COOKIE) {
+            (s, &mut result.saved)
+        } else if let Some(s) = name.strip_prefix(crate::logout::PREFIX) {
+            (s, &mut result.handle)
+        } else {
+            continue;
+        };
+        if !(suffix.is_empty()
+            || (suffix.len() == 25
+                && suffix.starts_with('-')
+                && suffix[1..].bytes().all(|b| b.is_ascii_alphanumeric())))
+            || !cookie_safe(value)
+            || slot.replace(value).is_some()
+            || (result.saved.is_some() && result.handle.is_some() && result.suffix != suffix)
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        result.suffix = suffix;
+    }
+    Ok(result)
+}
+
+fn pairs(headers: &hyper::HeaderMap) -> impl Iterator<Item = Result<&str, StatusCode>> {
+    headers.get_all(hyper::header::COOKIE).iter().flat_map(|h| {
+        let raw = h.to_str().map_err(|_| StatusCode::FORBIDDEN);
+        raw.unwrap_or("")
+            .split(';')
+            .map(move |pair| raw.map(|_| pair.trim()))
+    })
+}
+
+fn cookie<'a>(headers: &'a hyper::HeaderMap, prefix: &str) -> Result<Option<&'a str>, StatusCode> {
+    let mut found = None;
+    for item in pairs(headers) {
+        if let Some(token) = item?.strip_prefix(prefix) {
+            if !cookie_safe(token) || found.replace(token).is_some() {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+    }
+    Ok(found)
+}
+
+#[test]
+fn ambiguous_session_is_not_expiry() {
+    use hyper::header::COOKIE;
+    let mut headers = hyper::HeaderMap::new();
+    assert_eq!(saved_session(&headers), Ok(None));
+    headers.append(COOKIE, "__Host-nemo_session=one".parse().unwrap());
+    assert_eq!(saved_session(&headers), Ok(Some("one")));
+    headers.append(COOKIE, "__Host-nemo_session=two".parse().unwrap());
+    assert_eq!(saved_session(&headers), Err(StatusCode::FORBIDDEN));
+    headers.insert(COOKIE, "__Host-nemo_session=".parse().unwrap());
+    assert_eq!(saved_session(&headers), Err(StatusCode::FORBIDDEN));
 }
 
 // Classify raw dashboard lines or a URL-encoded form key. No values escape.
@@ -137,6 +199,7 @@ fn refresh_shapes_are_fixed_labels() {
 }
 
 pub struct Gateway {
+    pub logouts: crate::logout::Logouts,
     devices: crate::device::Guard,
     socket: PathBuf,
     worker: tokio::sync::Semaphore,
@@ -208,6 +271,7 @@ impl Gateway {
             worker: tokio::sync::Semaphore::new(1),
             devices: crate::device::Guard::new(),
             authority,
+            logouts: Default::default(),
             redirects: Default::default(),
         }
     }
@@ -362,7 +426,9 @@ impl Gateway {
             .worker
             .try_acquire()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        self.operation(4, &[], token.as_bytes()).await
+        let result = self.operation(4, &[], token.as_bytes()).await?;
+        self.logouts.forget(token);
+        Ok(result)
     }
 
     pub async fn logout(&self, token: &str) -> Result<(), StatusCode> {
@@ -371,7 +437,11 @@ impl Gateway {
             .worker
             .try_acquire()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        self.operation(5, &[], token.as_bytes()).await.map(|_| ())
+        let result = self.operation(5, &[], token.as_bytes()).await.map(|_| ());
+        if matches!(result, Ok(()) | Err(StatusCode::UNAUTHORIZED)) {
+            self.logouts.forget(token);
+        }
+        result
     }
 
     async fn operation(
@@ -486,6 +556,8 @@ mod tests {
         let gateway = Gateway::new(socket.clone(), "localhost".into());
         for (op, reply) in [
             (1, &b"\x02ok"[..]),
+            (5, b"\x02ok"),
+            (6, b"\x03old"),
             (3, b"\x01a\x01a"),
             (3, b"\x01a\x01;"),
             (3, b"\x01a\x03x"),

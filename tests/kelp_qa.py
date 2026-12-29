@@ -64,6 +64,12 @@ def service(argv, env):
 
 def run(tmp, args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("KELP_")}
+    if args.resume_menu:
+        args.native_resume = True
+    if args.native_resume and (args.observers or args.late_logout):
+        raise ValueError("run native and browser regressions separately")
+    if args.native_resume:
+        env["KELP_QA_NATIVE_RESUME"] = "1"
     if args.handoff:
         env["KELP_QA_HANDOFF"] = "1"
     env["KELP_QA_PROTOCOL"] = args.protocol
@@ -115,10 +121,17 @@ def run(tmp, args):
                     finally:
                         subprocess.run([*probe, profile, "cleanup"], check=True,
                                        env=menu_env, timeout=15)
+        # Browser probes and scripted requests must not inherit one another's
+        # admission counters. They still share the same Kelp process and TLS identity.
+        with service([args.nemo, config], env) as edge:
+            url = "https://localhost:" + edge["listen"].split(":")[-1]
             subprocess.run([sys.executable, "-B", Path(__file__).with_name("kelp_login.py"),
                             url, cert, transport / "enet_client", port, "--saved-world",
+                            *(["--late-logout"] if args.late_logout else []),
+                            *(["--native-resume"] if args.native_resume else []),
+                            *(["--resume-menu"] if args.resume_menu else []),
                             *(["--observers"] if args.observers else [])],
-                           check=True, env=env, timeout=120)
+                           check=True, env=env, timeout=1050 if args.late_logout else 120)
         # Only this disposable listener treats loopback as its trusted ingress.
         proxy = json.loads(config.read_text())
         proxy["trusted_proxies"] = ["127.0.0.1"]
@@ -144,6 +157,9 @@ def run(tmp, args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", type=Path)
+    parser.add_argument("--late-logout", action="store_true", help="wait for the real 15 minute browser expiry")
+    parser.add_argument("--native-resume", action="store_true")
+    parser.add_argument("--resume-menu", action="store_true")
     parser.add_argument("--trace-auth", action="store_true")
     parser.add_argument("--observers", action="store_true")
     parser.add_argument("--handoff", action="store_true", help="require one loopback ENet redirect before menu")

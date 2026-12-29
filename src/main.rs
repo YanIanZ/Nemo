@@ -4,6 +4,7 @@ mod cache;
 mod config;
 mod device;
 mod discovery;
+mod logout;
 mod origin;
 mod pulse;
 mod stream;
@@ -66,10 +67,10 @@ fn html(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
     response
 }
 
-fn session_cookie(value: Option<&str>) -> header::HeaderValue {
+fn session_cookie(suffix: &str, value: Option<&str>) -> header::HeaderValue {
     let (token, max_age) = value.map_or(("", 0), |token| (token, 900));
     header::HeaderValue::from_str(&format!(
-        "{}={token}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Strict",
+        "{}{suffix}={token}; Path=/; Max-Age={max_age}; Secure; HttpOnly; SameSite=Strict",
         auth::SESSION_COOKIE
     ))
     .expect("validated cookie token")
@@ -82,38 +83,49 @@ fn issued_session(headers: &hyper::HeaderMap) -> bool {
         .filter_map(|value| value.to_str().ok())
         .filter_map(|s| s.split(';').next())
         .filter_map(|s| s.split_once('='))
-        .any(|(name, value)| name == auth::SESSION_COOKIE && !value.is_empty())
+        .any(|(name, value)| name.starts_with(auth::SESSION_COOKIE) && !value.is_empty())
 }
 
 #[test]
 fn trace_distinguishes_form_and_session_cookies() {
     let mut headers = hyper::HeaderMap::new();
     headers.append(header::SET_COOKIE, "__Host-nemo_form=test".parse().unwrap());
-    headers.append(header::SET_COOKIE, session_cookie(None));
+    headers.append(header::SET_COOKIE, session_cookie("", None));
     assert!(!issued_session(&headers));
-    headers.append(header::SET_COOKIE, session_cookie(Some("token")));
+    headers.append(header::SET_COOKIE, session_cookie("", Some("token")));
     assert!(issued_session(&headers));
 }
 
-fn authenticated(result: auth::LoginResult) -> Response<Full<Bytes>> {
+fn rotate(gateway: &auth::Gateway, token: &str, old: Option<&str>, headers: &mut hyper::HeaderMap) {
+    if let Some(suffix) = old {
+        headers.append(header::SET_COOKIE, session_cookie(suffix, None));
+        logout::clear(suffix, headers);
+    }
+    gateway.logouts.issue(token, headers);
+}
+
+fn authenticated(
+    gateway: &auth::Gateway,
+    result: auth::LoginResult,
+    old: Option<&str>,
+) -> Response<Full<Bytes>> {
     let mut response = html(StatusCode::OK, result.body());
-    response.headers_mut().insert(
-        header::SET_COOKIE,
-        session_cookie(result.refresh.as_deref()),
-    );
+    if let Some(token) = result.refresh {
+        rotate(gateway, &token, old, response.headers_mut());
+    }
     response
 }
 
-fn clear_saved_session(mut response: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
+fn clear_saved_session(suffix: &str, mut response: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
     response
         .headers_mut()
-        .append(header::SET_COOKIE, session_cookie(None));
+        .append(header::SET_COOKIE, session_cookie(suffix, None));
     response
 }
 
 // A validation URL is consumed as a ticket by the native WebView.
 // Navigate to a fresh GET instead of rendering an error document there.
-fn native_sign_in() -> Response<Full<Bytes>> {
+fn native_sign_in(suffix: &str) -> Response<Full<Bytes>> {
     let mut response = reply(StatusCode::SEE_OTHER, Bytes::new());
     response.headers_mut().insert(
         header::LOCATION,
@@ -123,7 +135,7 @@ fn native_sign_in() -> Response<Full<Bytes>> {
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
     );
-    clear_saved_session(response)
+    clear_saved_session(suffix, response)
 }
 
 fn auth_budget() -> Duration {
@@ -293,7 +305,15 @@ async fn inner_route(
     let discovery_reply = (request.method() == Method::POST
         && request.uri().path() == "/growtopia/server_data.php")
         .then(|| discovery.response(request.headers()));
-    let saved = auth::saved_session(request.headers()).map(str::to_owned);
+    let credentials = match auth::credentials(request.headers()) {
+        Ok(c) => c,
+        Err(status) if login || native_start => return Ok(reply(status, Bytes::new())),
+        Err(_) => Default::default(),
+    };
+    let suffix = credentials.suffix.to_owned();
+    let saved = credentials.saved.map(str::to_owned);
+    let logout_handle = credentials.handle.map(str::to_owned);
+    let old = (saved.is_some() || logout_handle.is_some()).then_some(suffix.as_str());
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     let content_type_ok = request
@@ -345,7 +365,7 @@ async fn inner_route(
             .is_some_and(|(g, cookie)| g.native_redirect(cookie, begin))
     };
     if native_start && saved.is_none() {
-        return Ok(native_sign_in());
+        return Ok(native_sign_in(&suffix));
     }
     if native_start && valid_form && saved.is_some() && !pending(true) {
         return Ok(html(
@@ -357,7 +377,7 @@ async fn inner_route(
         && !((valid_form || (body.is_empty() && (no_type || content_type_ok))) && pending(false))
     {
         if saved.is_none() {
-            return Ok(native_sign_in());
+            return Ok(native_sign_in(&suffix));
         }
         return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
     }
@@ -371,38 +391,76 @@ async fn inner_route(
         }
         (&Method::POST, "/player/logout") => {
             use subtle::ConstantTimeEq;
-            let (Some(gateway), Some(saved), Some(form)) = (gateway, saved, form_cookie) else {
-                return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
+            let forbidden = || reply(StatusCode::FORBIDDEN, Bytes::new());
+            let (Some(gateway), Some(form)) = (gateway, form_cookie) else {
+                return Ok(forbidden());
+            };
+            let Some((submitted, id)) = std::str::from_utf8(&body)
+                .ok()
+                .and_then(|s| s.strip_prefix("_token="))
+                .and_then(|s| s.split_once("&_login="))
+            else {
+                return Ok(forbidden());
             };
             if !has_origin
                 || !content_type_ok
-                || !bool::from(body.as_ref().ct_eq(format!("_token={form}").as_bytes()))
+                || !bool::from(submitted.as_bytes().ct_eq(form.as_bytes()))
+                || id.len() != 48
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric())
             {
-                return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
+                return Ok(forbidden());
             }
-            let status = gateway
-                .logout(&saved)
-                .await
-                .err()
-                .unwrap_or(StatusCode::NO_CONTENT);
-            clear_saved_session(reply(status, Bytes::new()))
+            let Some(handle) = logout_handle else {
+                // An already cleared jar has nothing left to revoke.
+                return Ok(if saved.is_none() {
+                    reply(StatusCode::NO_CONTENT, Bytes::new())
+                } else {
+                    forbidden()
+                });
+            };
+            let Some((expected, target)) =
+                gateway.logouts.lookup(&suffix, &handle, saved.as_deref())
+            else {
+                return Ok(forbidden());
+            };
+            if !bool::from(id.as_bytes().ct_eq(expected.as_bytes())) {
+                return Ok(forbidden());
+            }
+            // Both control replies are definitive. EOF or a timeout leaves
+            // the same login available for an explicit retry.
+            let status = match gateway.logout(&target).await {
+                Ok(()) => StatusCode::NO_CONTENT,
+                Err(StatusCode::UNAUTHORIZED) => StatusCode::UNAUTHORIZED,
+                Err(status) => return Ok(reply(status, Bytes::new())),
+            };
+            let mut response = clear_saved_session(&suffix, reply(status, Bytes::new()));
+            logout::clear(&suffix, response.headers_mut());
+            response
         }
         (&Method::GET | &Method::POST, "/player/login/dashboard") => match gateway {
             // Logout on macOS is local. The next Play posts a dashboard
             // without a native grant instead of the normal checktoken flow.
             Some(g) if native_post && no_type && !auth::native_field_pair(&body) => {
-                if let Some(session) = saved.as_deref() {
+                let target = match logout_handle {
+                    Some(handle) => {
+                        let entry = g.logouts.lookup(&suffix, &handle, saved.as_deref());
+                        if saved.is_some() && entry.is_none() {
+                            return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
+                        }
+                        entry.map(|(_, token)| token)
+                    }
+                    None => saved,
+                };
+                if let Some(session) = target.as_deref() {
                     match g.logout(session).await {
                         Ok(()) | Err(StatusCode::UNAUTHORIZED) => (),
-                        Err(status) => {
-                            return Ok(clear_saved_session(html(
-                                status,
-                                "Session service unavailable.",
-                            )))
-                        }
+                        Err(status) => return Ok(html(status, "Session service unavailable.")),
                     }
                 }
-                clear_saved_session(g.dashboard(false, None, &body))
+                let mut page =
+                    clear_saved_session(&suffix, g.dashboard(false, form_cookie.as_deref(), &body));
+                logout::clear(&suffix, page.headers_mut());
+                page
             }
             Some(g)
                 if method == Method::POST
@@ -413,19 +471,30 @@ async fn inner_route(
                 match g.native_resume(&body, ip, form_cookie.as_deref()).await {
                     Ok(Some(browser)) => {
                         let mut page = g.dashboard(true, form_cookie.as_deref(), &body);
-                        page.headers_mut()
-                            .append(header::SET_COOKIE, session_cookie(Some(&browser)));
+                        rotate(&g, &browser, old, page.headers_mut());
                         page
                     }
                     Ok(None) => g.dashboard(false, form_cookie.as_deref(), &body),
                     Err(status) => html(status, "Login unavailable."),
                 }
             }
-            Some(g) => g.dashboard(
-                saved.is_some() && method == Method::GET,
-                form_cookie.as_deref(),
-                &body,
-            ),
+            Some(g) => {
+                let mut page = g.dashboard(
+                    saved.is_some() && method == Method::GET,
+                    form_cookie.as_deref(),
+                    &body,
+                );
+                if method == Method::GET {
+                    if let Some((id, _)) = logout_handle
+                        .as_deref()
+                        .and_then(|h| g.logouts.lookup(&suffix, h, saved.as_deref()))
+                    {
+                        page.headers_mut()
+                            .insert("nemo-logout-id", id.parse().unwrap());
+                    }
+                }
+                page
+            }
             None => html(StatusCode::SERVICE_UNAVAILABLE, "Login unavailable."),
         },
         (&Method::POST, "/player/growid/login/validate") => match gateway {
@@ -434,12 +503,15 @@ async fn inner_route(
                     .login(&body, saved.as_deref(), form_cookie.as_deref(), ip)
                     .await
                 {
-                    Ok(result) => authenticated(result),
+                    Ok(result) => authenticated(&gateway, result, old),
                     Err(StatusCode::UNAUTHORIZED)
                         if form_urlencoded::parse(&body)
                             .any(|(key, value)| key == "type" && value == "resume") =>
                     {
-                        clear_saved_session(gateway.dashboard(false, form_cookie.as_deref(), &[]))
+                        clear_saved_session(
+                            &suffix,
+                            gateway.dashboard(false, form_cookie.as_deref(), &[]),
+                        )
                     }
                     Err(StatusCode::TOO_MANY_REQUESTS) => {
                         gate.metrics.inc_http_rejected();
@@ -476,12 +548,15 @@ async fn inner_route(
                 .refresh(ip, form_cookie.as_deref(), &body, saved.as_deref())
                 .await
             {
-                Ok(result) => authenticated(result),
-                Err(StatusCode::UNAUTHORIZED) if native_refresh => native_sign_in(),
-                Err(StatusCode::UNAUTHORIZED) => clear_saved_session(html(
-                    StatusCode::OK,
-                    r#"{"status":"error","message":"Sign in again."}"#,
-                )),
+                Ok(result) => authenticated(&gateway, result, old),
+                Err(StatusCode::UNAUTHORIZED) if native_refresh => native_sign_in(&suffix),
+                Err(StatusCode::UNAUTHORIZED) => clear_saved_session(
+                    &suffix,
+                    html(
+                        StatusCode::OK,
+                        r#"{"status":"error","message":"Sign in again."}"#,
+                    ),
+                ),
                 Err(status) => html(
                     status,
                     r#"{"status":"error","message":"Login service unavailable."}"#,
@@ -531,7 +606,7 @@ impl AuthTrace {
             method,
             native_fields: None,
             refresh_shape: None,
-            has_cookie: auth::saved_session(request.headers()).is_some(),
+            has_cookie: matches!(auth::saved_session(request.headers()), Ok(Some(_))),
         })
     }
 

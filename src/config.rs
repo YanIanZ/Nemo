@@ -71,9 +71,12 @@ impl Config {
                 .keys()
                 .any(|name| *name != name.to_ascii_lowercase())
             || !config.listen.ip().is_loopback()
-            || !config.game.is_ipv4()
-            || !config.game.ip().is_loopback()
-            || config.game.port() == 0
+            || !game_allowed(
+                config.game,
+                std::env::var_os("KELP_LISTEN").as_deref(),
+                std::env::var_os("KELP_TUNNEL").as_deref(),
+                wireguard,
+            )
             || config.login_host.len() > 253
             || config.login_host.split('.').any(|label| {
                 label.is_empty()
@@ -120,5 +123,69 @@ pub struct LoginBudget {
 impl Default for LoginBudget {
     fn default() -> Self {
         Self { rps: 4, burst: 12 }
+    }
+}
+
+// Discovery never overrides the operator's game address. Kelp verifies
+// address ownership and binds ingress to the authenticated interface.
+fn game_allowed(
+    game: SocketAddr,
+    listen: Option<&std::ffi::OsStr>,
+    tunnel: Option<&std::ffi::OsStr>,
+    verify: impl FnOnce(&str) -> bool,
+) -> bool {
+    let SocketAddr::V4(addr) = game else {
+        return false;
+    };
+    if addr.port() == 0
+        || listen.is_some_and(|v| v.to_str().and_then(|s| s.parse().ok()) != Some(game))
+    {
+        return false;
+    }
+    if addr.ip().is_loopback() {
+        return tunnel.is_none()
+            && (listen.is_none() || *addr.ip() == std::net::Ipv4Addr::LOCALHOST);
+    }
+    let Some(name) = tunnel.and_then(|t| t.to_str()) else {
+        return false;
+    };
+    listen.is_some()
+        && addr.ip().is_private()
+        && addr.port() >= 1024
+        && (1..=15).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && verify(name)
+}
+
+fn wireguard(name: &str) -> bool {
+    cfg!(target_os = "linux")
+        && std::fs::read_to_string(format!("/sys/class/net/{name}/uevent"))
+            .is_ok_and(|v| v.lines().any(|l| l == "DEVTYPE=wireguard"))
+}
+
+#[test]
+fn discovery_requires_matching_authenticated_endpoint() {
+    let game = "10.8.0.1:17091";
+    let check = |address: &str, listen: &str, tunnel: &str, verified: bool| {
+        game_allowed(
+            address.parse().unwrap(),
+            Some(listen.as_ref()),
+            Some(tunnel.as_ref()),
+            |_| verified,
+        )
+    };
+    assert!(check(game, game, "wg0", true));
+    assert!(!check(game, game, "wg0", false));
+    assert!(!check(game, game, "../wg", true));
+    assert!(!check(game, "10.8.0.2:17091", "wg0", true));
+    for bad in [
+        "0.0.0.0:17091",
+        "192.0.2.1:17091",
+        "10.8.0.1:0",
+        "[::]:17091",
+    ] {
+        assert!(!check(bad, bad, "wg0", true));
     }
 }
