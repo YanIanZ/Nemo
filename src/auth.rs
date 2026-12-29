@@ -9,6 +9,9 @@ use tokio::{
     net::UnixStream,
 };
 
+// Kelp permits 10 seconds per operation and pauses 100 ms between requests.
+pub const CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(11);
+
 pub struct LoginResult {
     pub ticket: String,
     pub refresh: Option<String>,
@@ -34,35 +37,294 @@ fn cookie_safe(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte))
 }
 
-pub fn saved_session(headers: &hyper::HeaderMap) -> Option<&str> {
-    let mut tokens = headers
-        .get_all(hyper::header::COOKIE)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(';'))
-        .filter_map(|entry| entry.trim().strip_prefix("__Host-nemo_session="));
-    let token = tokens.next().filter(|value| cookie_safe(value))?;
-    tokens.next().is_none().then_some(token)
+pub fn saved_session(headers: &hyper::HeaderMap) -> Result<Option<&str>, StatusCode> {
+    credentials(headers).map(|c| c.saved)
+}
+
+pub fn form_cookie(headers: &hyper::HeaderMap) -> Option<&str> {
+    cookie(headers, "__Host-nemo_form=")
+        .ok()
+        .flatten()
+        .filter(|s| s.len() == 48 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+// Both names share a random suffix. A delayed deletion can therefore
+// only affect the generation that sent the request. Accept legacy names
+// during upgrades, but never combine generations.
+#[derive(Default)]
+pub struct Credentials<'a> {
+    pub suffix: &'a str,
+    pub saved: Option<&'a str>,
+    pub handle: Option<&'a str>,
+}
+
+pub fn credentials(headers: &hyper::HeaderMap) -> Result<Credentials<'_>, StatusCode> {
+    let mut result = Credentials::default();
+    for item in pairs(headers) {
+        let item = item?;
+        let (name, value) = item.split_once('=').unwrap_or((item, ""));
+        let (suffix, slot) = if let Some(s) = name.strip_prefix(SESSION_COOKIE) {
+            (s, &mut result.saved)
+        } else if let Some(s) = name.strip_prefix(crate::logout::PREFIX) {
+            (s, &mut result.handle)
+        } else {
+            continue;
+        };
+        if !(suffix.is_empty()
+            || (suffix.len() == 25
+                && suffix.starts_with('-')
+                && suffix[1..].bytes().all(|b| b.is_ascii_alphanumeric())))
+            || !cookie_safe(value)
+            || slot.replace(value).is_some()
+            || (result.saved.is_some() && result.handle.is_some() && result.suffix != suffix)
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        result.suffix = suffix;
+    }
+    Ok(result)
+}
+
+fn pairs(headers: &hyper::HeaderMap) -> impl Iterator<Item = Result<&str, StatusCode>> {
+    headers.get_all(hyper::header::COOKIE).iter().flat_map(|h| {
+        let raw = h.to_str().map_err(|_| StatusCode::FORBIDDEN);
+        raw.unwrap_or("")
+            .split(';')
+            .map(move |pair| raw.map(|_| pair.trim()))
+    })
+}
+
+fn cookie<'a>(headers: &'a hyper::HeaderMap, prefix: &str) -> Result<Option<&'a str>, StatusCode> {
+    let mut found = None;
+    for item in pairs(headers) {
+        if let Some(token) = item?.strip_prefix(prefix) {
+            if !cookie_safe(token) || found.replace(token).is_some() {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+    }
+    Ok(found)
+}
+
+#[test]
+fn ambiguous_session_is_not_expiry() {
+    use hyper::header::COOKIE;
+    let mut headers = hyper::HeaderMap::new();
+    assert_eq!(saved_session(&headers), Ok(None));
+    headers.append(COOKIE, "__Host-nemo_session=one".parse().unwrap());
+    assert_eq!(saved_session(&headers), Ok(Some("one")));
+    headers.append(COOKIE, "__Host-nemo_session=two".parse().unwrap());
+    assert_eq!(saved_session(&headers), Err(StatusCode::FORBIDDEN));
+    headers.insert(COOKIE, "__Host-nemo_session=".parse().unwrap());
+    assert_eq!(saved_session(&headers), Err(StatusCode::FORBIDDEN));
+}
+
+// Classify raw dashboard lines or a URL-encoded form key. No values escape.
+pub fn native_field_pair(body: &[u8]) -> bool {
+    fn pair(text: &str) -> bool {
+        let (mut name, mut secret) = (false, false);
+        for line in text.trim_end_matches('\0').lines() {
+            if let Some((key, value)) = line.split_once('|') {
+                name |= key.eq_ignore_ascii_case("tankIDName") && !value.is_empty();
+                secret |= key.eq_ignore_ascii_case("tankIDPass") && !value.is_empty();
+            }
+        }
+        name && secret
+    }
+    std::str::from_utf8(body).is_ok_and(pair)
+        || form_urlencoded::parse(body).any(|(key, _)| pair(&key))
+}
+
+#[test]
+fn dashboard_field_presence_only() {
+    assert!(native_field_pair(b"tankIDName|fixture\ntankIDPass|dummy\0"));
+    assert!(native_field_pair(
+        b"tankIDName%7Cfixture%0AtankIDPass%7Cdummy="
+    ));
+    assert!(!native_field_pair(b"tankIDName|fixture\ntankIDPass|\0"));
+}
+
+// Diagnostic only. Never use client-supplied fields as proof of identity.
+pub fn refresh_shape(body: &[u8]) -> &'static str {
+    fn pair(body: &[u8]) -> bool {
+        let (mut refresh, mut data) = (false, false);
+        for (key, value) in form_urlencoded::parse(body) {
+            if !value.is_empty() {
+                refresh |= key == "refreshToken";
+                data |= key == "clientData";
+            }
+        }
+        refresh && data
+    }
+    if body.is_empty() {
+        return "empty";
+    }
+    if let Ok(serde_json::Value::Object(fields)) = serde_json::from_slice(body) {
+        return if ["refreshToken", "clientData"].iter().all(|key| {
+            fields
+                .get(*key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+        }) {
+            "json"
+        } else {
+            "other"
+        };
+    }
+    if pair(body) {
+        return "form";
+    }
+    let mut fields = form_urlencoded::parse(body);
+    if let Some((key, _)) = fields.next() {
+        if fields.next().is_none() && pair(key.as_bytes()) {
+            return "wrapped_form";
+        }
+    }
+    "other"
+}
+
+#[test]
+fn refresh_shapes_are_fixed_labels() {
+    assert_eq!(refresh_shape(b"refreshToken=a&clientData=b"), "form");
+    assert_eq!(
+        refresh_shape(b"refreshToken%3Da%26clientData%3Db="),
+        "wrapped_form"
+    );
+    assert_eq!(
+        refresh_shape(br#"{"refreshToken":"a","clientData":"b"}"#),
+        "json"
+    );
+    assert_eq!(refresh_shape(b"refreshToken=a&clientData="), "other");
+    assert_eq!(refresh_shape(b""), "empty");
 }
 
 pub struct Gateway {
+    pub logouts: crate::logout::Logouts,
+    devices: crate::device::Guard,
     socket: PathBuf,
-    form_token: String,
+    worker: tokio::sync::Semaphore,
+    authority: String,
+    redirects: std::sync::Mutex<std::collections::HashMap<[u8; 32], std::time::Instant>>,
+}
+
+// Versioned op 5 is logout. Never retry native resume with a legacy frame.
+const NATIVE_RESUME: u8 = 6;
+
+// The native QA client posts newline-separated saved fields. Ignore legacy passwords.
+fn native_fields(body: &[u8]) -> Option<(&str, &str)> {
+    let mut name = None;
+    let mut grant = None;
+    let text = std::str::from_utf8(body).ok()?;
+    for line in text.strip_suffix('\0').unwrap_or(text).lines() {
+        let Some((key, value)) = line.split_once('|') else {
+            continue;
+        };
+        if key.eq_ignore_ascii_case("tankIDName") && name.replace(value).is_some() {
+            return None;
+        }
+        if key.eq_ignore_ascii_case("tankIDPass") && grant.replace(value).is_some() {
+            return None;
+        }
+    }
+    let name = name?;
+    let grant = grant?.strip_prefix("K1.")?;
+    ((3..=20).contains(&name.len())
+        && name.bytes().all(|b| b.is_ascii_alphanumeric())
+        && grant.starts_with("cf1.")
+        && cookie_safe(grant))
+    .then_some((name, grant))
 }
 
 impl Gateway {
-    pub fn new(socket: PathBuf) -> Self {
-        Self {
-            socket,
-            form_token: rand::rngs::OsRng
-                .sample_iter(Alphanumeric)
-                .take(48)
-                .map(char::from)
-                .collect(),
+    pub async fn native_resume(
+        &self,
+        body: &[u8],
+        ip: std::net::IpAddr,
+        form: Option<&str>,
+    ) -> Result<Option<String>, StatusCode> {
+        let Some((name, grant)) = native_fields(body) else {
+            return Ok(None);
+        };
+        let key = form
+            .map(str::to_owned)
+            .unwrap_or_else(|| rand::random::<u128>().to_string());
+        self.devices.dashboard(&key, body);
+        self.devices.check(ip, &key, false)?;
+        let _permit = self
+            .worker
+            .try_acquire()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        match self
+            .operation(NATIVE_RESUME, name.as_bytes(), grant.as_bytes())
+            .await
+        {
+            Ok(result) if cookie_safe(&result.ticket) => Ok(Some(result.ticket)),
+            Ok(_) => Err(StatusCode::BAD_GATEWAY),
+            Err(StatusCode::UNAUTHORIZED) => Ok(None),
+            Err(status) => Err(status),
         }
     }
 
-    pub fn dashboard(&self, saved: bool) -> String {
+    pub fn new(socket: PathBuf, authority: String) -> Self {
+        Self {
+            socket,
+            worker: tokio::sync::Semaphore::new(1),
+            devices: crate::device::Guard::new(),
+            authority,
+            logouts: Default::default(),
+            redirects: Default::default(),
+        }
+    }
+
+    // A WebKit redirect can lose its entity headers or body. Bind a single
+    // continuation to the existing session, never to a shared loopback IP.
+    pub fn native_redirect(&self, cookie: &str, begin: bool) -> bool {
+        use sha2::{Digest, Sha256};
+        let key: [u8; 32] = Sha256::digest(cookie.as_bytes()).into();
+        let Ok(mut pending) = self.redirects.lock() else {
+            return false;
+        };
+        pending.retain(|_, t| t.elapsed() < std::time::Duration::from_secs(10));
+        if !begin {
+            return pending.remove(&key).is_some();
+        }
+        if pending.len() >= 64 && !pending.contains_key(&key) {
+            return false;
+        }
+        pending.insert(key, std::time::Instant::now());
+        true
+    }
+
+    pub fn accepts(&self, headers: &hyper::HeaderMap, check_origin: bool) -> bool {
+        let mut hosts = headers.get_all(hyper::header::HOST).iter();
+        if !hosts
+            .next()
+            .is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(self.authority.as_bytes()))
+            || hosts.next().is_some()
+        {
+            return false;
+        }
+        let mut origins = headers.get_all(hyper::header::ORIGIN).iter();
+        !check_origin
+            || (origins.next().is_none_or(|h| {
+                h.as_bytes()
+                    .eq_ignore_ascii_case(format!("https://{}", self.authority).as_bytes())
+            }) && origins.next().is_none())
+    }
+
+    pub fn dashboard(
+        &self,
+        saved: bool,
+        cookie: Option<&str>,
+        body: &[u8],
+    ) -> hyper::Response<http_body_util::Full<hyper::body::Bytes>> {
+        let token = cookie.map(str::to_owned).unwrap_or_else(|| {
+            rand::rngs::OsRng
+                .sample_iter(Alphanumeric)
+                .take(48)
+                .map(char::from)
+                .collect()
+        });
         let resume = if saved {
             r#"<form class="resume" method="post" action="/player/growid/login/validate">
 <input type="hidden" name="_token" value="{{FORM_TOKEN}}">
@@ -71,12 +333,27 @@ impl Gateway {
         } else {
             ""
         };
-        include_str!("dashboard.html")
+        self.devices.dashboard(&token, body);
+        let page = include_str!("dashboard.html")
             .replace("{{SAVED_FORM}}", resume)
-            .replace("{{FORM_TOKEN}}", &self.form_token)
+            .replace("{{FORM_TOKEN}}", &token);
+        let mut response = super::html(StatusCode::OK, page);
+        response.headers_mut().append(
+            hyper::header::SET_COOKIE,
+            format!("__Host-nemo_form={token}; Path=/; Secure; HttpOnly; SameSite=Strict")
+                .parse()
+                .unwrap(),
+        );
+        response
     }
 
-    pub async fn login(&self, body: &[u8], saved: Option<&str>) -> Result<LoginResult, StatusCode> {
+    pub async fn login(
+        &self,
+        body: &[u8],
+        saved: Option<&str>,
+        cookie: Option<&str>,
+        ip: std::net::IpAddr,
+    ) -> Result<LoginResult, StatusCode> {
         let mut form = std::collections::BTreeMap::new();
         for (key, value) in form_urlencoded::parse(body) {
             if !matches!(key.as_ref(), "_token" | "growId" | "password" | "type")
@@ -86,10 +363,15 @@ impl Gateway {
             }
         }
         let token = form.get("_token").ok_or(StatusCode::FORBIDDEN)?;
-        if !bool::from(token.as_bytes().ct_eq(self.form_token.as_bytes())) {
+        if !bool::from(
+            token
+                .as_bytes()
+                .ct_eq(cookie.ok_or(StatusCode::FORBIDDEN)?.as_bytes()),
+        ) {
             return Err(StatusCode::FORBIDDEN);
         }
         if form.get("type").is_some_and(|value| value == "resume") {
+            self.devices.check(ip, token, false)?;
             return self.resume(saved).await;
         }
         let name = form
@@ -107,28 +389,70 @@ impl Gateway {
         {
             return Err(StatusCode::BAD_REQUEST);
         }
-        match form.get("type").map(|value| value.as_ref()) {
-            Some("reg") => {
-                self.control(1, name, password)
-                    .await
-                    .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-                    .ok_or(StatusCode::UNAUTHORIZED)?;
-            }
-            Some("log") => {}
-            _ => return Err(StatusCode::BAD_REQUEST),
+        let action = form.get("type").map(|value| value.as_ref());
+        if !matches!(action, Some("reg" | "log")) {
+            return Err(StatusCode::BAD_REQUEST);
         }
-        self.control(3, name, password)
-            .await
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-            .ok_or(StatusCode::UNAUTHORIZED)
+        self.devices.check(ip, token, action == Some("reg"))?;
+        let _permit = self
+            .worker
+            .try_acquire()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if action == Some("reg") {
+            self.operation(1, name, password).await?;
+        }
+        self.operation(3, name, password).await
     }
 
-    pub async fn resume(&self, token: Option<&str>) -> Result<LoginResult, StatusCode> {
+    pub async fn refresh(
+        &self,
+        ip: std::net::IpAddr,
+        form: Option<&str>,
+        body: &[u8],
+        saved: Option<&str>,
+    ) -> Result<LoginResult, StatusCode> {
+        // Native HTTP stacks may have a different cookie jar from the dashboard.
+        let key = form.or(saved).ok_or(StatusCode::UNAUTHORIZED)?;
+        self.devices.dashboard(key, body);
+        self.devices.check(ip, key, false)?;
+        self.resume(saved).await
+    }
+
+    async fn resume(&self, token: Option<&str>) -> Result<LoginResult, StatusCode> {
         let token = token
             .filter(|value| cookie_safe(value))
             .ok_or(StatusCode::UNAUTHORIZED)?;
-        self.control(4, &[], token.as_bytes())
+        let _permit = self
+            .worker
+            .try_acquire()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let result = self.operation(4, &[], token.as_bytes()).await?;
+        self.logouts.forget(token);
+        Ok(result)
+    }
+
+    pub async fn logout(&self, token: &str) -> Result<(), StatusCode> {
+        self.native_redirect(token, false);
+        let _permit = self
+            .worker
+            .try_acquire()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let result = self.operation(5, &[], token.as_bytes()).await.map(|_| ());
+        if matches!(result, Ok(()) | Err(StatusCode::UNAUTHORIZED)) {
+            self.logouts.forget(token);
+        }
+        result
+    }
+
+    async fn operation(
+        &self,
+        op: u8,
+        name: &[u8],
+        secret: &[u8],
+    ) -> Result<LoginResult, StatusCode> {
+        tokio::time::timeout(CONTROL_TIMEOUT, self.control(op, name, secret))
             .await
+            .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
             .ok_or(StatusCode::UNAUTHORIZED)
     }
@@ -142,7 +466,7 @@ impl Gateway {
     ) -> io::Result<Option<LoginResult>> {
         let mut stream = UnixStream::connect(&self.socket).await?;
         stream
-            .write_all(&[op, name.len() as u8, password.len() as u8])
+            .write_all(&[0xff, 1, op, name.len() as u8, password.len() as u8])
             .await?;
         stream.write_all(name).await?;
         stream.write_all(password).await?;
@@ -150,17 +474,29 @@ impl Gateway {
         if length == 0 {
             return Ok(None);
         }
-        if op == 1 && length == 1 {
+        if matches!(op, 1 | 5) {
+            if length != 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid control acknowledgement",
+                ));
+            }
             return Ok(Some(LoginResult {
                 ticket: String::new(),
                 refresh: None,
             }));
         }
         let ticket = Self::read_token(&mut stream, length).await?;
+        if ticket.as_bytes() == password {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid game ticket",
+            ));
+        }
         let refresh = if matches!(op, 3 | 4) {
             let length = stream.read_u8().await?;
             let token = Self::read_token(&mut stream, length).await?;
-            if !cookie_safe(&token) {
+            if !cookie_safe(&token) || token == ticket || token.as_bytes() == password {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "invalid browser session",
@@ -198,5 +534,52 @@ impl Gateway {
             io::ErrorKind::Unsupported,
             "Unix control socket unavailable",
         ))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn malformed_control_responses_fail_closed() {
+        // Private temporary directory, independent of any running Kelp.
+        let root = std::env::temp_dir().join(format!("nemo-{}", rand::random::<u64>()));
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&root)
+            .unwrap();
+        let socket = root.join("qa");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let gateway = Gateway::new(socket.clone(), "localhost".into());
+        for (op, reply) in [
+            (1, &b"\x02ok"[..]),
+            (5, b"\x02ok"),
+            (6, b"\x03old"),
+            (3, b"\x01a\x01a"),
+            (3, b"\x01a\x01;"),
+            (3, b"\x01a\x03x"),
+            (4, b"\x03old\x03new"),
+            (4, b"\x03new\x03old"),
+        ] {
+            let peer = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0; 8];
+                stream.read_exact(&mut request).await.unwrap();
+                assert_eq!(&request[..5], &[0xff, 1, op, 0, 3]);
+                stream.write_all(reply).await.unwrap();
+            };
+            let (result, ()) = tokio::join!(gateway.control(op, b"", b"old"), peer);
+            assert!(result.is_err());
+        }
+        let _permit = gateway.worker.try_acquire().unwrap();
+        assert!(matches!(
+            gateway.resume(Some("old")).await,
+            Err(StatusCode::SERVICE_UNAVAILABLE)
+        ));
+        std::fs::remove_file(socket).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }
