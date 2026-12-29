@@ -70,3 +70,10 @@ once. On return, a WebView that retained the cookie attempts saved login
 automatically. Run the integration script with `--saved-world` against
 Kelp configured for native catalog and world QA to verify refresh rotation and
 map delivery using the independent client.
+
+## Kelp 0.9 integration
+
+Use the Rust gateway for control v1. Redeem each game ticket within two
+minutes. The saved session lasts 900 seconds and a separate logout handle
+lasts up to 24 hours. See [browser logout, private discovery and the
+paired QA commands](docs/KELP_QA.md).
