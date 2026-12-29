@@ -147,17 +147,47 @@ impl Admission {
         })
     }
 
-    pub fn client(&self, peer: IpAddr, headers: &hyper::HeaderMap) -> Option<IpAddr> {
-        if !self.proxies.is_trusted(peer) {
-            return self.proxies.checked_client_ip(peer, None, None);
+    pub fn resolve_peer(
+        &self,
+        peer: IpAddr,
+        headers: &hyper::HeaderMap,
+    ) -> Option<crate::cloudflare::PeerIdentity> {
+        let direct_peer = canonicalize_ip(peer);
+        if !self.proxies.is_trusted(direct_peer) {
+            return Some(crate::cloudflare::PeerIdentity {
+                direct_peer,
+                client_ip: direct_peer,
+                via_trusted_proxy: false,
+                country_iso: None,
+            });
         }
-        // The configured ingress overwrites XFF. Do not trust a second header family.
-        let mut values = headers.get_all("x-forwarded-for").iter();
-        let xff = values.next().map(|v| v.to_str()).transpose().ok()?;
-        if values.next().is_some() || headers.contains_key("forwarded") {
+        if self.mode == DeploymentMode::Cloudflare {
+            return crate::cloudflare::extract_cloudflare_client(direct_peer, headers);
+        }
+        // Reverse-proxy / local trusted ingress overwrites XFF; reject ambiguous header families.
+        if headers.contains_key("forwarded")
+            || headers.contains_key("cf-connecting-ip")
+            || headers.contains_key("true-client-ip")
+        {
             return None;
         }
-        self.proxies.checked_client_ip(peer, xff, None)
+        let mut values = headers.get_all("x-forwarded-for").iter();
+        let xff = values.next().map(|v| v.to_str()).transpose().ok()?;
+        if values.next().is_some() {
+            return None;
+        }
+        let client_ip = self.proxies.checked_client_ip(direct_peer, xff, None)?;
+        Some(crate::cloudflare::PeerIdentity {
+            direct_peer,
+            client_ip,
+            via_trusted_proxy: true,
+            country_iso: None,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn client(&self, peer: IpAddr, headers: &hyper::HeaderMap) -> Option<IpAddr> {
+        self.resolve_peer(peer, headers).map(|p| p.client_ip)
     }
 
     fn now(&self) -> u64 {

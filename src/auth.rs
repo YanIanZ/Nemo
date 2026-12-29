@@ -237,6 +237,8 @@ fn refresh_shapes_are_fixed_labels() {
 pub struct Gateway {
     pub logouts: crate::logout::Logouts,
     pub attempts: crate::identity::Attempts,
+    pub intel: std::sync::Arc<crate::intelligence::SecurityIntelligence>,
+    pub turnstile: std::sync::Arc<crate::cloudflare::TurnstileVerifier>,
     devices: crate::device::Guard,
     socket: PathBuf,
     worker: tokio::sync::Semaphore,
@@ -315,16 +317,35 @@ impl Gateway {
         }
     }
 
-    pub fn new(socket: PathBuf, authority: String) -> Self {
+    pub fn new(
+        socket: PathBuf,
+        authority: String,
+        intel: std::sync::Arc<crate::intelligence::SecurityIntelligence>,
+        turnstile: std::sync::Arc<crate::cloudflare::TurnstileVerifier>,
+    ) -> Self {
         Self {
             socket,
             worker: tokio::sync::Semaphore::new(1),
             attempts: crate::identity::Attempts::new(),
+            intel,
+            turnstile,
             devices: crate::device::Guard::new(),
             authority,
             logouts: Default::default(),
             redirects: Default::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub fn for_test(socket: PathBuf, authority: String) -> Self {
+        let intel = std::sync::Arc::new(
+            crate::intelligence::SecurityIntelligence::new(&Default::default()).unwrap(),
+        );
+        let turnstile = std::sync::Arc::new(
+            crate::cloudflare::TurnstileVerifier::new(&Default::default(), authority.clone())
+                .unwrap(),
+        );
+        Self::new(socket, authority, intel, turnstile)
     }
 
     // A WebKit redirect can lose its entity headers or body. Bind a single
@@ -390,19 +411,35 @@ impl Gateway {
             .take(32)
             .map(char::from)
             .collect();
+        let (ts_script, ts_widget, csp) = if let Some(site_key) = self.turnstile.site_key() {
+            (
+                format!(
+                    r#"<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer nonce="{nonce}"></script>"#
+                ),
+                format!(r#"<div class="cf-turnstile" data-sitekey="{site_key}"></div>"#),
+                format!(
+                    "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com"
+                ),
+            )
+        } else {
+            (
+                String::new(),
+                String::new(),
+                format!(
+                    "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'"
+                ),
+            )
+        };
         let page = include_str!("dashboard.html")
             .replace("{{NONCE}}", &nonce)
+            .replace("{{TURNSTILE_SCRIPT}}", &ts_script)
+            .replace("{{TURNSTILE_WIDGET}}", &ts_widget)
             .replace("{{SAVED_FORM}}", resume)
             .replace("{{FORM_TOKEN}}", &token);
         let mut response = super::html(StatusCode::OK, page);
-        response.headers_mut().insert(
-            hyper::header::CONTENT_SECURITY_POLICY,
-            format!(
-                "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'"
-            )
-            .parse()
-            .unwrap(),
-        );
+        response
+            .headers_mut()
+            .insert(hyper::header::CONTENT_SECURITY_POLICY, csp.parse().unwrap());
         response.headers_mut().append(
             hyper::header::SET_COOKIE,
             format!("__Host-nemo_form={token}; Path=/; Secure; HttpOnly; SameSite=Strict")
@@ -430,7 +467,11 @@ impl Gateway {
                 .position(|&b| b == b'=')
                 .ok_or(StatusCode::BAD_REQUEST)?;
             let key = std::str::from_utf8(&pair[..pos]).map_err(|_| StatusCode::BAD_REQUEST)?;
-            if !matches!(key, "_token" | "growId" | "password" | "type") || form.contains_key(key) {
+            if !matches!(
+                key,
+                "_token" | "growId" | "password" | "type" | "cf-turnstile-response"
+            ) || form.contains_key(key)
+            {
                 return Err(StatusCode::BAD_REQUEST);
             }
             form.insert(key, decode_form_value(&pair[pos + 1..])?);
@@ -468,22 +509,71 @@ impl Gateway {
             return Err(StatusCode::BAD_REQUEST);
         }
         // Account & subnet brute-force / spray checks run before touching the Kelp Argon2id worker.
-        let (account_tag, subnet_tag, _) = self.attempts.check(&normalized, ip)?;
-        self.devices.check(ip, token, action == Some("reg"))?;
+        let is_reg = action == Some("reg");
+        let (account_tag, subnet_tag, prior_failures) = self.attempts.check(&normalized, ip)?;
+        self.devices.check(ip, token, is_reg)?;
+
+        // Optional local IP DB + ProxyCheck risk assessment and Turnstile verification.
+        let risk = self
+            .intel
+            .assess(ip, prior_failures, is_reg, false, false)
+            .await;
+        if risk.action == crate::risk::RiskAction::TemporaryRestriction {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        if risk.action == crate::risk::RiskAction::RateLimit {
+            self.devices.check(ip, token, true)?;
+        }
+        let cf_token = form.get("cf-turnstile-response").map(|v| v.as_str());
+        match self
+            .turnstile
+            .verify(
+                cf_token,
+                ip,
+                risk.action == crate::risk::RiskAction::RequireVerification,
+            )
+            .await
+        {
+            crate::cloudflare::TurnstileOutcome::NotRequired
+            | crate::cloudflare::TurnstileOutcome::Verified => {}
+            crate::cloudflare::TurnstileOutcome::FallbackRateLimit => {
+                self.devices.check(ip, token, true)?;
+            }
+            crate::cloudflare::TurnstileOutcome::MissingOrInvalidToken => {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            crate::cloudflare::TurnstileOutcome::ProviderUnavailable => {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+
         let _permit = self
             .worker
             .try_acquire()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let result = async {
-            if action == Some("reg") {
+            if is_reg {
                 self.operation(1, name, password).await?;
             }
             self.operation(3, name, password).await
         }
         .await;
         let status = result.as_ref().map_or_else(|&e| e, |_| StatusCode::OK);
-        self.attempts
+        let post_signals = self
+            .attempts
             .finish(account_tag, subnet_tag, country, status);
+        if post_signals.atypical_session || post_signals.country_change {
+            let _ = self
+                .intel
+                .assess(
+                    ip,
+                    post_signals.prior_failures,
+                    false,
+                    post_signals.atypical_session,
+                    post_signals.country_change,
+                )
+                .await;
+        }
         result
     }
 
@@ -684,7 +774,7 @@ mod tests {
             ticket: Zeroizing::new("secret-ticket-123".into()),
             refresh: Some(Zeroizing::new("secret-refresh-456".into())),
         };
-        let gateway = Gateway::new("/tmp/secret.sock".into(), "localhost".into());
+        let gateway = Gateway::for_test("/tmp/secret.sock".into(), "localhost".into());
         let creds = Credentials {
             suffix: "-secret",
             saved: Some("secret-session"),
@@ -713,7 +803,7 @@ mod tests {
             .unwrap();
         let socket = root.join("qa");
         let listener = UnixListener::bind(&socket).unwrap();
-        let gateway = Gateway::new(socket.clone(), "localhost".into());
+        let gateway = Gateway::for_test(socket.clone(), "localhost".into());
         for (op, reply) in [
             (1, &b"\x02ok"[..]),
             (5, b"\x02ok"),

@@ -116,6 +116,10 @@ pub struct Config {
     pub allow_tls12: bool,
     pub origin_pull_ca: Option<PathBuf>,
     #[serde(default)]
+    pub turnstile: crate::cloudflare::TurnstileConfig,
+    #[serde(default)]
+    pub security: crate::intelligence::SecurityProvidersConfig,
+    #[serde(default)]
     pub login_budget: LoginBudget,
     #[serde(default)]
     pub trusted_proxies: Vec<String>,

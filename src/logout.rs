@@ -146,7 +146,7 @@ mod tests {
 #[test]
 fn delayed_logout_deletes_only_the_submitted_generation() {
     use crate::auth::{credentials, Gateway};
-    let gateway = Gateway::new("unused".into(), "localhost".into());
+    let gateway = Gateway::for_test("unused".into(), "localhost".into());
     let mut jar = std::collections::BTreeMap::new();
     let apply = |jar: &mut std::collections::BTreeMap<String, String>, headers: &HeaderMap| {
         for h in headers.get_all(header::SET_COOKIE) {

@@ -1,13 +1,16 @@
 mod admission;
 mod auth;
 mod cache;
+mod cloudflare;
 mod config;
 mod device;
 mod discovery;
 mod identity;
+mod intelligence;
 mod logout;
 mod origin;
 mod pulse;
+mod risk;
 mod stream;
 mod tls;
 
@@ -230,11 +233,13 @@ impl Edge {
         let cache = &self.cache;
         let limits = self.limits;
         let local_peer = ip.is_loopback();
-        let Some(ip) = gate.client(ip, request.headers()) else {
+        let Some(peer_id) = gate.resolve_peer(ip, request.headers()) else {
             gate.record_strike(ip);
             gate.metrics.inc_http_rejected();
             return Ok(reply(StatusCode::BAD_REQUEST, Bytes::new()));
         };
+        let ip = peer_id.client_ip;
+        let country = peer_id.country_str();
         if let Err(status) = gate.validate_hygiene(&request) {
             gate.record_strike(ip);
             gate.metrics.inc_http_rejected();
@@ -545,7 +550,7 @@ impl Edge {
                         }
                     }
                     match gateway
-                        .login(&body, saved.as_deref(), form_cookie.as_deref(), ip, None)
+                        .login(&body, saved.as_deref(), form_cookie.as_deref(), ip, country)
                         .await
                     {
                         Ok(result) => authenticated(&gateway, result, old),
@@ -617,6 +622,18 @@ impl Edge {
             }
             _ => reply(StatusCode::NOT_FOUND, Bytes::new()),
         };
+        let mut response = response;
+        if path.starts_with("/player/") {
+            let out = response.headers_mut();
+            out.insert(
+                header::CACHE_CONTROL,
+                header::HeaderValue::from_static("no-store, private"),
+            );
+            out.insert(
+                "cdn-cache-control",
+                header::HeaderValue::from_static("no-store"),
+            );
+        }
         Ok(response)
     }
 }
@@ -699,6 +716,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let loaded_tls = tls::load(&cfg)?;
     let mut acceptor = loaded_tls.acceptor;
     let mut tls_generation = 1u64;
+    let intel = Arc::new(intelligence::SecurityIntelligence::new(&cfg.security)?);
+    let turnstile = Arc::new(cloudflare::TurnstileVerifier::new(
+        &cfg.turnstile,
+        cfg.login_host.clone(),
+    )?);
     let gate = Arc::new(admission::Admission::new(
         cfg.deployment_mode,
         &cfg.login_budget,
@@ -716,6 +738,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 "tls_remaining_secs":loaded_tls.remaining_secs,
                 "tls_status":tls::status_label(loaded_tls.status),
                 "mtls":loaded_tls.mtls,
+                "turnstile":turnstile.enabled(),
             })
         );
         return Ok(());
@@ -747,7 +770,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let gateway = cfg
         .control_socket
         .clone()
-        .map(|socket| auth::Gateway::new(socket, authority))
+        .map(|socket| auth::Gateway::new(socket, authority, intel.clone(), turnstile.clone()))
         .map(Arc::new);
     let trace_budget = Arc::new(AtomicUsize::new(if cfg.trace_auth { 100 } else { 0 }));
     gate.metrics.set_ready(true);
@@ -778,7 +801,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 #[cfg(not(unix))]
                 std::future::pending::<()>().await;
             } => {
-                gate.report(gateway.as_ref().map(|g| g.attempts.snapshot()));
+                gate.report(Some(serde_json::json!({
+                    "attempts": gateway.as_ref().map(|g| g.attempts.snapshot()),
+                    "providers": intel.snapshot(),
+                    "turnstile": turnstile.snapshot(),
+                })));
                 pulse::report();
             },
             _ = async {
@@ -842,7 +869,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     stop.send_replace(true);
     while tasks.join_next().await.is_some() {}
     gate.metrics.set_active_connections(0);
-    gate.report(gateway.as_ref().map(|g| g.attempts.snapshot()));
+    gate.report(Some(serde_json::json!({
+        "attempts": gateway.as_ref().map(|g| g.attempts.snapshot()),
+        "providers": intel.snapshot(),
+        "turnstile": turnstile.snapshot(),
+    })));
     println!(
         "{}",
         serde_json::json!({"event":"shutdown","accepted":accepted})

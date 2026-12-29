@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nemo</title>
+{{TURNSTILE_SCRIPT}}
 <style>
   * { box-sizing: border-box; }
   body {
@@ -115,6 +116,7 @@
              aria-describedby="password-hint">
       <small id="password-hint">At least 12 characters for a new account</small>
     </div>
+    {{TURNSTILE_WIDGET}}
     <div class="actions">
       <button type="submit" name="type" value="log">Log in</button>
       <button type="submit" name="type" value="reg">Create account</button>
