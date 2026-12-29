@@ -82,7 +82,7 @@ pub(crate) struct Timer {
 
 pub(crate) fn start(path: &str) -> Timer {
     let route = match path {
-        "/healthz" => &PULSE.health,
+        "/healthz" | "/readyz" => &PULSE.health,
         "/growtopia/server_data.php" => &PULSE.discovery,
         "/player/login/dashboard" => &PULSE.dashboard,
         "/player/growid/login/validate" => &PULSE.login,

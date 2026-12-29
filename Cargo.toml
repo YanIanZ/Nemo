@@ -4,7 +4,7 @@ resolver = "2"
 [package]
 name = "nemo"
 default-run = "nemo"
-version = "0.1.0-dev"
+version = "0.2.0-alpha"
 edition = "2021"
 license-file = "LICENSE"
 publish = false
@@ -16,8 +16,10 @@ qa-native-refresh = []
 comfort-core = { git = "https://github.com/YanIanZ/Comfort.git", rev = "1c00bbb3b4d3ccb99c190322af37a8a7ef8ff612" }
 comfort-security = { git = "https://github.com/YanIanZ/Comfort.git", rev = "1c00bbb3b4d3ccb99c190322af37a8a7ef8ff612" }
 http-body-util = "0.1"
+httpdate = "1"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "signal", "time", "io-util", "sync"] }
@@ -27,3 +29,4 @@ rand = "0.8"
 subtle = "2"
 sha2 = "0.11"
 ring = "0.17"
+zeroize = "1"

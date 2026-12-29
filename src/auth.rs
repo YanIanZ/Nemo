@@ -334,10 +334,24 @@ impl Gateway {
             ""
         };
         self.devices.dashboard(&token, body);
+        let nonce: String = rand::rngs::OsRng
+            .sample_iter(Alphanumeric)
+            .take(32)
+            .map(char::from)
+            .collect();
         let page = include_str!("dashboard.html")
+            .replace("{{NONCE}}", &nonce)
             .replace("{{SAVED_FORM}}", resume)
             .replace("{{FORM_TOKEN}}", &token);
         let mut response = super::html(StatusCode::OK, page);
+        response.headers_mut().insert(
+            hyper::header::CONTENT_SECURITY_POLICY,
+            format!(
+                "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'; style-src 'unsafe-inline'; script-src 'nonce-{nonce}'"
+            )
+            .parse()
+            .unwrap(),
+        );
         response.headers_mut().append(
             hyper::header::SET_COOKIE,
             format!("__Host-nemo_form={token}; Path=/; Secure; HttpOnly; SameSite=Strict")
@@ -458,13 +472,51 @@ impl Gateway {
     }
 
     #[cfg(unix)]
+    pub fn socket_ready(&self) -> bool {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let Ok((probe, _)) = UnixStream::pair() else {
+            return false;
+        };
+        let Ok(cred) = probe.peer_cred() else {
+            return false;
+        };
+        self.socket
+            .symlink_metadata()
+            .is_ok_and(|meta| meta.file_type().is_socket() && meta.uid() == cred.uid())
+    }
+
+    #[cfg(not(unix))]
+    pub fn socket_ready(&self) -> bool {
+        false
+    }
+
+    #[cfg(unix)]
     async fn control(
         &self,
         op: u8,
         name: &[u8],
         password: &[u8],
     ) -> io::Result<Option<LoginResult>> {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let deny = || {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "untrusted control endpoint",
+            )
+        };
+        let uid = UnixStream::pair()?.0.peer_cred()?.uid();
+        let endpoint = self.socket.symlink_metadata()?;
+        if !endpoint.file_type().is_socket()
+            || endpoint.uid() != uid
+            || name.len() > 20
+            || password.len() > 128
+        {
+            return Err(deny());
+        }
         let mut stream = UnixStream::connect(&self.socket).await?;
+        if stream.peer_cred()?.uid() != uid {
+            return Err(deny());
+        }
         stream
             .write_all(&[0xff, 1, op, name.len() as u8, password.len() as u8])
             .await?;

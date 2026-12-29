@@ -41,7 +41,7 @@ impl Origin {
                 "invalid QA cache origin",
             ));
         }
-        let ca = crate::read_pem(&cfg.ca, false)?;
+        let ca = crate::tls::read_pem(&cfg.ca, false)?;
         let mut tls = (*comfort_security::tls::build_secure_client_config(Some(&ca))
             .map_err(io::Error::other)?)
         .clone();

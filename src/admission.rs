@@ -9,6 +9,7 @@ use std::{
 
 pub struct Admission {
     proxies: TrustedProxyPolicy,
+    max_connections: usize,
     start: Instant,
     latency: [AtomicU64; 5],
     connections: ShieldEngine,
@@ -18,18 +19,19 @@ pub struct Admission {
 }
 
 impl Admission {
-    pub fn new(budget: &crate::config::LoginBudget, proxies: &[IpAddr]) -> ComfortResult<Self> {
-        let entries = proxies
-            .iter()
-            .map(|ip| format!("{ip}/{}", if ip.is_ipv4() { 32 } else { 128 }))
-            .collect::<Vec<_>>();
+    pub fn new(
+        budget: &crate::config::LoginBudget,
+        proxies: &[String],
+        max_connections: usize,
+    ) -> ComfortResult<Self> {
         let login = ShieldConfig {
             per_ip_rps: budget.rps,
             per_ip_burst: budget.burst,
             ..Default::default()
         };
         Ok(Self {
-            proxies: TrustedProxyPolicy::from_cidr_strings(&entries)?,
+            proxies: TrustedProxyPolicy::from_cidr_strings(proxies)?,
+            max_connections: max_connections.max(1),
             start: Instant::now(),
             latency: Default::default(),
             connections: ShieldEngine::new(Default::default(), 0),
@@ -60,7 +62,7 @@ impl Admission {
         match self.connections.check_connection_admission(
             ip,
             active,
-            super::CONNECTIONS,
+            self.max_connections,
             self.now(),
         ) {
             Ok(()) => true,
@@ -108,7 +110,7 @@ mod tests {
 
     #[test]
     fn login_burst_spares_discovery_and_refills() {
-        let gate = Admission::new(&Default::default(), &[]).unwrap();
+        let gate = Admission::new(&Default::default(), &[], 64).unwrap();
         let ip = "127.0.0.1".parse().unwrap();
         for _ in 0..12 {
             gate.request(ip, true).unwrap();
@@ -127,12 +129,12 @@ mod tests {
         let mut headers = hyper::HeaderMap::new();
         headers.insert("x-forwarded-for", "192.0.2.1, 192.0.2.2".parse().unwrap());
         assert_eq!(
-            Admission::new(&Default::default(), &[])
+            Admission::new(&Default::default(), &[], 64)
                 .unwrap()
                 .client(peer, &headers),
             Some(peer)
         );
-        let gate = Admission::new(&Default::default(), &[peer]).unwrap();
+        let gate = Admission::new(&Default::default(), &[peer.to_string()], 64).unwrap();
         assert_eq!(
             gate.client(peer, &headers).unwrap().to_string(),
             "192.0.2.2"
@@ -148,7 +150,7 @@ mod tests {
         headers.insert("forwarded", "for=192.0.2.1".parse().unwrap());
         assert_eq!(gate.client(peer, &headers), None);
         assert_eq!(
-            Admission::new(&Default::default(), &[])
+            Admission::new(&Default::default(), &[], 64)
                 .unwrap()
                 .client(peer, &headers),
             Some(peer)
@@ -157,7 +159,7 @@ mod tests {
 
     #[test]
     fn overload_recovers() {
-        let gate = Admission::new(&Default::default(), &[]).unwrap();
+        let gate = Admission::new(&Default::default(), &[], 64).unwrap();
         let ip = "::1".parse().unwrap();
         assert!(!gate.connect(ip, 60));
         assert!(gate.connect(ip, 0));

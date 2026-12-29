@@ -113,6 +113,9 @@ assert body["status"] == "error"
 assert "token" not in body
 PYTEST
 "${curl_qa[@]}" -f "$base/player/validate/close" | rg -Fq 'window.close();'
+test "$("${curl_qa[@]}" -f "$base/healthz")" = "ready"
+test "$("${curl_qa[@]}" -f "$base/readyz")" = "ready"
+test "$("${curl_qa[@]}" -I -o /dev/null -w '%{http_code}' "$base/readyz")" = 200
 python3 - "$port" "$tmp/cert.pem" <<'REUSE'
 import http.client, ssl, sys
 conn = http.client.HTTPSConnection("localhost", int(sys.argv[1]), timeout=4,

@@ -545,14 +545,16 @@ dependencies = [
 
 [[package]]
 name = "nemo"
-version = "0.1.0-dev"
+version = "0.2.0-alpha"
 dependencies = [
  "comfort-core",
  "comfort-security",
  "form_urlencoded",
  "http-body-util",
+ "httpdate",
  "hyper",
  "hyper-util",
+ "percent-encoding",
  "rand",
  "ring",
  "serde",
@@ -561,6 +563,7 @@ dependencies = [
  "subtle",
  "tokio",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]

@@ -8,8 +8,8 @@ mod logout;
 mod origin;
 mod pulse;
 mod stream;
+mod tls;
 
-use comfort_security::tls::{AcmeChallengeStore, TlsCertManager};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     body::{Bytes, Incoming},
@@ -21,7 +21,7 @@ use hyper::{
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use std::{
     convert::Infallible,
-    io::{self, Read},
+    io,
     path::Path,
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -30,39 +30,57 @@ use std::{
     time::Duration,
 };
 use tokio::{net::TcpListener, task::JoinSet, time::timeout};
-use tokio_rustls::TlsAcceptor;
-
-const CONNECTIONS: usize = 64;
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn reply(status: StatusCode, body: Bytes) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(body));
     *response.status_mut() = status;
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("text/plain"),
     );
-    response.headers_mut().insert(
+    headers.insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        header::HeaderValue::from_static("nosniff"),
     );
     response
 }
 
 fn html(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
     let mut response = reply(status, body.into());
-    response.headers_mut().insert(
+    let headers = response.headers_mut();
+    headers.insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    response.headers_mut().insert(
+    headers.insert(
         header::X_FRAME_OPTIONS,
         header::HeaderValue::from_static("DENY"),
     );
+    headers.insert(
+        header::REFERRER_POLICY,
+        header::HeaderValue::from_static("no-referrer"),
+    );
+    response
+}
+
+fn health_response(ok: bool, head: bool) -> Response<Full<Bytes>> {
+    if !ok {
+        return reply(StatusCode::SERVICE_UNAVAILABLE, Bytes::new());
+    }
+    let body = if head {
+        Bytes::new()
+    } else {
+        Bytes::from_static(b"ready")
+    };
+    let mut response = reply(StatusCode::OK, body);
     response.headers_mut().insert(
-        header::X_CONTENT_TYPE_OPTIONS,
-        header::HeaderValue::from_static("nosniff"),
+        header::CONTENT_LENGTH,
+        header::HeaderValue::from_static("5"),
     );
     response
 }
@@ -138,9 +156,9 @@ fn native_sign_in(suffix: &str) -> Response<Full<Bytes>> {
     clear_saved_session(suffix, response)
 }
 
-fn auth_budget() -> Duration {
+fn auth_budget(request_timeout: Duration) -> Duration {
     // Body read, registration, login and a small response margin.
-    REQUEST_TIMEOUT + 2 * auth::CONTROL_TIMEOUT + Duration::from_secs(1)
+    request_timeout + 2 * auth::CONTROL_TIMEOUT + Duration::from_secs(1)
 }
 
 fn refresh_form(body: &[u8]) -> bool {
@@ -182,397 +200,406 @@ fn is_auth_post(request: &Request<Incoming>) -> bool {
         )
 }
 
-async fn route(
-    request: Request<Incoming>,
-    discovery: discovery::Discovery,
-    gateway: Option<Arc<auth::Gateway>>,
-    gate: Arc<admission::Admission>,
-    ip: std::net::IpAddr,
-    cache: Arc<cache::Cache>,
-    trace: &mut Option<AuthTrace>,
-) -> Result<Response<Full<Bytes>>, Infallible> {
-    use hyper::body::Body;
-    let timer = pulse::start(request.uri().path());
-    let response = inner_route(request, discovery, gateway, gate, ip, cache, trace).await?;
-    timer.finish(
-        response.status(),
-        response.body().size_hint().exact().unwrap_or(0),
-    );
-    Ok(response)
-}
+impl Edge {
+    async fn route(
+        &self,
+        request: Request<Incoming>,
+        ip: std::net::IpAddr,
+        trace: &mut Option<AuthTrace>,
+    ) -> Result<Response<Full<Bytes>>, Infallible> {
+        use hyper::body::Body;
+        let timer = pulse::start(request.uri().path());
+        let response = self.inner_route(request, ip, trace).await?;
+        timer.finish(
+            response.status(),
+            response.body().size_hint().exact().unwrap_or(0),
+        );
+        Ok(response)
+    }
 
-async fn inner_route(
-    request: Request<Incoming>,
-    discovery: discovery::Discovery,
-    gateway: Option<Arc<auth::Gateway>>,
-    gate: Arc<admission::Admission>,
-    ip: std::net::IpAddr,
-    cache: Arc<cache::Cache>,
-    trace: &mut Option<AuthTrace>,
-) -> Result<Response<Full<Bytes>>, Infallible> {
-    let local_peer = ip.is_loopback();
-    let Some(ip) = gate.client(ip, request.headers()) else {
-        gate.metrics.inc_http_rejected();
-        return Ok(reply(StatusCode::BAD_REQUEST, Bytes::new()));
-    };
-    let login = is_auth_post(&request);
-    if let Err(error) = gate.request(ip, login) {
-        gate.metrics.record_error(error.kind());
-        gate.metrics.inc_http_rejected();
-        let mut response = reply(
-            StatusCode::from_u16(error.kind().http_status())
-                .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
-            Bytes::new(),
-        );
-        response.headers_mut().insert(
-            header::CONNECTION,
-            header::HeaderValue::from_static("close"),
-        );
-        return Ok(response);
-    }
-    if request.method() == Method::GET {
-        if request.uri().path() == "/healthz" {
-            return Ok(if gate.metrics.is_ready() {
-                reply(StatusCode::OK, Bytes::from_static(b"ready"))
-            } else {
-                reply(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
-            });
-        }
-        if let Some(key) = request.uri().path().strip_prefix("/cache/") {
-            if request.extensions().get::<stream::Busy>().is_some() {
-                gate.metrics.inc_http_rejected();
-                let mut busy = reply(StatusCode::SERVICE_UNAVAILABLE, Bytes::new());
-                busy.headers_mut()
-                    .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
-                busy.headers_mut().insert(
-                    header::CONNECTION,
-                    header::HeaderValue::from_static("close"),
-                );
-                return Ok(busy);
-            }
-            return Ok(cache.get(key, request.headers()).await);
-        }
-    }
-    let dashboard = request.uri().path() == "/player/login/dashboard";
-    let native_origin = request.headers().get_all(header::ORIGIN).iter().count() == 1
-        && request
-            .headers()
-            .get(header::ORIGIN)
-            .is_some_and(|value| value == "null")
-        && request
-            .headers()
-            .get("sec-fetch-site")
-            .is_none_or(|v| v == "none" || v == "same-origin");
-    // WebKit may serialize the origin as null on the native POST redirect.
-    // Never apply this exception to password or registration forms.
-    let no_type = !request.headers().contains_key(header::CONTENT_TYPE);
-    let local_webview = local_peer
-        && ip.is_loopback()
-        && request
-            .headers()
-            .get("sec-fetch-site")
-            .is_some_and(|v| v == "none")
-        && request
-            .headers()
-            .get_all(header::CONTENT_TYPE)
-            .iter()
-            .count()
-            <= 1
-        && native_origin
-        && request.method() == Method::POST
-        && request.headers().get_all("sec-fetch-site").iter().count() <= 1
-        && !request.headers().contains_key(header::REFERER);
-    let native_post = cfg!(feature = "qa-native-refresh") && local_webview;
-    let has_origin = request.headers().contains_key(header::ORIGIN);
-    let native_refresh =
-        native_post && request.uri().path() == "/player/growid/validate/checktoken";
-    let native_start = native_post && request.uri().path() == "/player/growid/checktoken";
-    let native_allowed = native_origin
-        || gateway
-            .as_ref()
-            .is_some_and(|g| g.accepts(request.headers(), true));
-    if request.uri().path().starts_with("/player/")
-        && gateway.as_ref().is_some_and(|g| {
-            !g.accepts(
-                request.headers(),
-                login && !(dashboard && native_origin) && !native_refresh,
-            )
-        })
-    {
-        return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
-    }
-    let form_cookie = auth::form_cookie(request.headers()).map(str::to_owned);
-    let discovery_reply = (request.method() == Method::POST
-        && request.uri().path() == "/growtopia/server_data.php")
-        .then(|| discovery.response(request.headers()));
-    let credentials = match auth::credentials(request.headers()) {
-        Ok(c) => c,
-        Err(status) if login || native_start => return Ok(reply(status, Bytes::new())),
-        Err(_) => Default::default(),
-    };
-    let suffix = credentials.suffix.to_owned();
-    let saved = credentials.saved.map(str::to_owned);
-    let logout_handle = credentials.handle.map(str::to_owned);
-    let old = (saved.is_some() || logout_handle.is_some()).then_some(suffix.as_str());
-    let method = request.method().clone();
-    let path = request.uri().path().to_owned();
-    let content_type_ok = request
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|value| {
-            value
-                .trim()
-                .eq_ignore_ascii_case("application/x-www-form-urlencoded")
-        });
-    let body = if method == Method::POST {
-        let Ok(collected) = timeout(
-            REQUEST_TIMEOUT,
-            Limited::new(request.into_body(), 4096).collect(),
-        )
-        .await
-        else {
-            return Ok(reply(StatusCode::REQUEST_TIMEOUT, Bytes::new()));
+    async fn inner_route(
+        &self,
+        request: Request<Incoming>,
+        ip: std::net::IpAddr,
+        trace: &mut Option<AuthTrace>,
+    ) -> Result<Response<Full<Bytes>>, Infallible> {
+        let discovery = &self.discovery;
+        let gateway = self.gateway.clone();
+        let gate = &self.gate;
+        let cache = &self.cache;
+        let limits = self.limits;
+        let local_peer = ip.is_loopback();
+        let Some(ip) = gate.client(ip, request.headers()) else {
+            gate.metrics.inc_http_rejected();
+            return Ok(reply(StatusCode::BAD_REQUEST, Bytes::new()));
         };
-        match collected {
-            Ok(body) => body.to_bytes(),
-            Err(error) if error.is::<http_body_util::LengthLimitError>() => {
-                return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, Bytes::new()));
+        let login = is_auth_post(&request);
+        if let Err(error) = gate.request(ip, login) {
+            gate.metrics.record_error(error.kind());
+            gate.metrics.inc_http_rejected();
+            let mut response = reply(
+                StatusCode::from_u16(error.kind().http_status())
+                    .unwrap_or(StatusCode::SERVICE_UNAVAILABLE),
+                Bytes::new(),
+            );
+            response.headers_mut().insert(
+                header::CONNECTION,
+                header::HeaderValue::from_static("close"),
+            );
+            return Ok(response);
+        }
+        if matches!(*request.method(), Method::GET | Method::HEAD) {
+            let head = request.method() == Method::HEAD;
+            if request.uri().path() == "/healthz" {
+                return Ok(health_response(gate.metrics.is_ready(), head));
             }
-            Err(_) => return Ok(reply(StatusCode::BAD_REQUEST, Bytes::new())),
+            if request.uri().path() == "/readyz" {
+                let ready =
+                    gate.metrics.is_ready() && gateway.as_ref().is_none_or(|g| g.socket_ready());
+                return Ok(health_response(ready, head));
+            }
+            if !head {
+                if let Some(key) = request.uri().path().strip_prefix("/cache/") {
+                    if request.extensions().get::<stream::Busy>().is_some() {
+                        gate.metrics.inc_http_rejected();
+                        let mut busy = reply(StatusCode::SERVICE_UNAVAILABLE, Bytes::new());
+                        busy.headers_mut()
+                            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+                        busy.headers_mut().insert(
+                            header::CONNECTION,
+                            header::HeaderValue::from_static("close"),
+                        );
+                        return Ok(busy);
+                    }
+                    return Ok(cache.get(key, request.headers()).await);
+                }
+            }
         }
-    } else {
-        Bytes::new()
-    };
-    if let Some(trace) = trace {
-        if method == Method::POST && trace.endpoint == "dashboard" {
-            trace.native_fields = Some(auth::native_field_pair(&body));
+        let dashboard = request.uri().path() == "/player/login/dashboard";
+        let native_origin = request.headers().get_all(header::ORIGIN).iter().count() == 1
+            && request
+                .headers()
+                .get(header::ORIGIN)
+                .is_some_and(|value| value == "null")
+            && request
+                .headers()
+                .get("sec-fetch-site")
+                .is_none_or(|v| v == "none" || v == "same-origin");
+        // WebKit may serialize the origin as null on the native POST redirect.
+        // Never apply this exception to password or registration forms.
+        let no_type = !request.headers().contains_key(header::CONTENT_TYPE);
+        let local_webview = local_peer
+            && ip.is_loopback()
+            && request
+                .headers()
+                .get("sec-fetch-site")
+                .is_some_and(|v| v == "none")
+            && request
+                .headers()
+                .get_all(header::CONTENT_TYPE)
+                .iter()
+                .count()
+                <= 1
+            && native_origin
+            && request.method() == Method::POST
+            && request.headers().get_all("sec-fetch-site").iter().count() <= 1
+            && !request.headers().contains_key(header::REFERER);
+        let native_post = cfg!(feature = "qa-native-refresh") && local_webview;
+        let has_origin = request.headers().contains_key(header::ORIGIN);
+        let native_refresh =
+            native_post && request.uri().path() == "/player/growid/validate/checktoken";
+        let native_start = native_post && request.uri().path() == "/player/growid/checktoken";
+        let native_allowed = native_origin
+            || gateway
+                .as_ref()
+                .is_some_and(|g| g.accepts(request.headers(), true));
+        if request.uri().path().starts_with("/player/")
+            && gateway.as_ref().is_some_and(|g| {
+                !g.accepts(
+                    request.headers(),
+                    login && !(dashboard && native_origin) && !native_refresh,
+                )
+            })
+        {
+            return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
         }
-        if method == Method::POST && matches!(trace.endpoint, "checktoken" | "refresh") {
-            trace.refresh_shape = Some(auth::refresh_shape(&body));
+        let form_cookie = auth::form_cookie(request.headers()).map(str::to_owned);
+        let discovery_reply = (request.method() == Method::POST
+            && request.uri().path() == "/growtopia/server_data.php")
+            .then(|| discovery.response(request.headers()));
+        let credentials = match auth::credentials(request.headers()) {
+            Ok(c) => c,
+            Err(status) if login || native_start => return Ok(reply(status, Bytes::new())),
+            Err(_) => Default::default(),
+        };
+        let suffix = credentials.suffix.to_owned();
+        let saved = credentials.saved.map(str::to_owned);
+        let logout_handle = credentials.handle.map(str::to_owned);
+        let old = (saved.is_some() || logout_handle.is_some()).then_some(suffix.as_str());
+        let method = request.method().clone();
+        let path = request.uri().path().to_owned();
+        let content_type_ok = request
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(';').next())
+            .is_some_and(|value| {
+                value
+                    .trim()
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+            });
+        let request_timeout = Duration::from_millis(limits.request_timeout_ms);
+        let body = if method == Method::POST {
+            let Ok(collected) = timeout(
+                request_timeout,
+                Limited::new(request.into_body(), limits.max_post_bytes).collect(),
+            )
+            .await
+            else {
+                return Ok(reply(StatusCode::REQUEST_TIMEOUT, Bytes::new()));
+            };
+            match collected {
+                Ok(body) => body.to_bytes(),
+                Err(error) if error.is::<http_body_util::LengthLimitError>() => {
+                    return Ok(reply(StatusCode::PAYLOAD_TOO_LARGE, Bytes::new()));
+                }
+                Err(_) => return Ok(reply(StatusCode::BAD_REQUEST, Bytes::new())),
+            }
+        } else {
+            Bytes::new()
+        };
+        if let Some(trace) = trace {
+            if method == Method::POST && trace.endpoint == "dashboard" {
+                trace.native_fields = Some(auth::native_field_pair(&body));
+            }
+            if method == Method::POST && matches!(trace.endpoint, "checktoken" | "refresh") {
+                trace.refresh_shape = Some(auth::refresh_shape(&body));
+            }
         }
-    }
-    if let Some(response) = discovery_reply {
-        return Ok(response);
-    }
-    let valid_form =
-        (native_start || native_refresh) && (no_type || content_type_ok) && refresh_form(&body);
-    let pending = |begin| {
-        gateway
-            .as_ref()
-            .zip(saved.as_deref())
-            .is_some_and(|(g, cookie)| g.native_redirect(cookie, begin))
-    };
-    if native_start && saved.is_none() {
-        return Ok(native_sign_in(&suffix));
-    }
-    if native_start && valid_form && saved.is_some() && !pending(true) {
-        return Ok(html(
-            StatusCode::SERVICE_UNAVAILABLE,
-            r#"{"status":"error","message":"Please retry."}"#,
-        ));
-    }
-    if native_refresh
-        && !((valid_form || (body.is_empty() && (no_type || content_type_ok))) && pending(false))
-    {
-        if saved.is_none() {
+        if let Some(response) = discovery_reply {
+            return Ok(response);
+        }
+        let valid_form =
+            (native_start || native_refresh) && (no_type || content_type_ok) && refresh_form(&body);
+        let pending = |begin| {
+            gateway
+                .as_ref()
+                .zip(saved.as_deref())
+                .is_some_and(|(g, cookie)| g.native_redirect(cookie, begin))
+        };
+        if native_start && saved.is_none() {
             return Ok(native_sign_in(&suffix));
         }
-        return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
-    }
-    let response = match (&method, path.as_str()) {
-        (_, "/growtopia/server_data.php") => {
-            let mut response = reply(StatusCode::METHOD_NOT_ALLOWED, Bytes::new());
-            response
-                .headers_mut()
-                .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
-            response
+        if native_start && valid_form && saved.is_some() && !pending(true) {
+            return Ok(html(
+                StatusCode::SERVICE_UNAVAILABLE,
+                r#"{"status":"error","message":"Please retry."}"#,
+            ));
         }
-        (&Method::POST, "/player/logout") => {
-            use subtle::ConstantTimeEq;
-            let forbidden = || reply(StatusCode::FORBIDDEN, Bytes::new());
-            let (Some(gateway), Some(form)) = (gateway, form_cookie) else {
-                return Ok(forbidden());
-            };
-            let Some((submitted, id)) = std::str::from_utf8(&body)
-                .ok()
-                .and_then(|s| s.strip_prefix("_token="))
-                .and_then(|s| s.split_once("&_login="))
-            else {
-                return Ok(forbidden());
-            };
-            if !has_origin
-                || !content_type_ok
-                || !bool::from(submitted.as_bytes().ct_eq(form.as_bytes()))
-                || id.len() != 48
-                || !id.bytes().all(|b| b.is_ascii_alphanumeric())
-            {
-                return Ok(forbidden());
+        if native_refresh
+            && !((valid_form || (body.is_empty() && (no_type || content_type_ok)))
+                && pending(false))
+        {
+            if saved.is_none() {
+                return Ok(native_sign_in(&suffix));
             }
-            let Some(handle) = logout_handle else {
-                // An already cleared jar has nothing left to revoke.
-                return Ok(if saved.is_none() {
-                    reply(StatusCode::NO_CONTENT, Bytes::new())
-                } else {
-                    forbidden()
-                });
-            };
-            let Some((expected, target)) =
-                gateway.logouts.lookup(&suffix, &handle, saved.as_deref())
-            else {
-                return Ok(forbidden());
-            };
-            if !bool::from(id.as_bytes().ct_eq(expected.as_bytes())) {
-                return Ok(forbidden());
-            }
-            // Both control replies are definitive. EOF or a timeout leaves
-            // the same login available for an explicit retry.
-            let status = match gateway.logout(&target).await {
-                Ok(()) => StatusCode::NO_CONTENT,
-                Err(StatusCode::UNAUTHORIZED) => StatusCode::UNAUTHORIZED,
-                Err(status) => return Ok(reply(status, Bytes::new())),
-            };
-            let mut response = clear_saved_session(&suffix, reply(status, Bytes::new()));
-            logout::clear(&suffix, response.headers_mut());
-            response
+            return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
         }
-        (&Method::GET | &Method::POST, "/player/login/dashboard") => match gateway {
-            // Logout on macOS is local. The next Play posts a dashboard
-            // without a native grant instead of the normal checktoken flow.
-            Some(g) if native_post && no_type && !auth::native_field_pair(&body) => {
-                let target = match logout_handle {
-                    Some(handle) => {
-                        let entry = g.logouts.lookup(&suffix, &handle, saved.as_deref());
-                        if saved.is_some() && entry.is_none() {
-                            return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
-                        }
-                        entry.map(|(_, token)| token)
-                    }
-                    None => saved,
+        let response = match (&method, path.as_str()) {
+            (_, "/growtopia/server_data.php") => {
+                let mut response = reply(StatusCode::METHOD_NOT_ALLOWED, Bytes::new());
+                response
+                    .headers_mut()
+                    .insert(header::ALLOW, header::HeaderValue::from_static("POST"));
+                response
+            }
+            (&Method::POST, "/player/logout") => {
+                use subtle::ConstantTimeEq;
+                let forbidden = || reply(StatusCode::FORBIDDEN, Bytes::new());
+                let (Some(gateway), Some(form)) = (gateway, form_cookie) else {
+                    return Ok(forbidden());
                 };
-                if let Some(session) = target.as_deref() {
-                    match g.logout(session).await {
-                        Ok(()) | Err(StatusCode::UNAUTHORIZED) => (),
-                        Err(status) => return Ok(html(status, "Session service unavailable.")),
-                    }
-                }
-                let mut page =
-                    clear_saved_session(&suffix, g.dashboard(false, form_cookie.as_deref(), &body));
-                logout::clear(&suffix, page.headers_mut());
-                page
-            }
-            Some(g)
-                if method == Method::POST
-                    && saved.is_none()
-                    && native_allowed
-                    && content_type_ok =>
-            {
-                match g.native_resume(&body, ip, form_cookie.as_deref()).await {
-                    Ok(Some(browser)) => {
-                        let mut page = g.dashboard(true, form_cookie.as_deref(), &body);
-                        rotate(&g, &browser, old, page.headers_mut());
-                        page
-                    }
-                    Ok(None) => g.dashboard(false, form_cookie.as_deref(), &body),
-                    Err(status) => html(status, "Login unavailable."),
-                }
-            }
-            Some(g) => {
-                let mut page = g.dashboard(
-                    saved.is_some() && method == Method::GET,
-                    form_cookie.as_deref(),
-                    &body,
-                );
-                if method == Method::GET {
-                    if let Some((id, _)) = logout_handle
-                        .as_deref()
-                        .and_then(|h| g.logouts.lookup(&suffix, h, saved.as_deref()))
-                    {
-                        page.headers_mut()
-                            .insert("nemo-logout-id", id.parse().unwrap());
-                    }
-                }
-                page
-            }
-            None => html(StatusCode::SERVICE_UNAVAILABLE, "Login unavailable."),
-        },
-        (&Method::POST, "/player/growid/login/validate") => match gateway {
-            Some(gateway) if content_type_ok => {
-                match gateway
-                    .login(&body, saved.as_deref(), form_cookie.as_deref(), ip)
-                    .await
+                let Some((submitted, id)) = std::str::from_utf8(&body)
+                    .ok()
+                    .and_then(|s| s.strip_prefix("_token="))
+                    .and_then(|s| s.split_once("&_login="))
+                else {
+                    return Ok(forbidden());
+                };
+                if !has_origin
+                    || !content_type_ok
+                    || !bool::from(submitted.as_bytes().ct_eq(form.as_bytes()))
+                    || id.len() != 48
+                    || !id.bytes().all(|b| b.is_ascii_alphanumeric())
                 {
-                    Ok(result) => authenticated(&gateway, result, old),
-                    Err(StatusCode::UNAUTHORIZED)
-                        if form_urlencoded::parse(&body)
-                            .any(|(key, value)| key == "type" && value == "resume") =>
-                    {
-                        clear_saved_session(
-                            &suffix,
-                            gateway.dashboard(false, form_cookie.as_deref(), &[]),
-                        )
+                    return Ok(forbidden());
+                }
+                let Some(handle) = logout_handle else {
+                    // An already cleared jar has nothing left to revoke.
+                    return Ok(if saved.is_none() {
+                        reply(StatusCode::NO_CONTENT, Bytes::new())
+                    } else {
+                        forbidden()
+                    });
+                };
+                let Some((expected, target)) =
+                    gateway.logouts.lookup(&suffix, &handle, saved.as_deref())
+                else {
+                    return Ok(forbidden());
+                };
+                if !bool::from(id.as_bytes().ct_eq(expected.as_bytes())) {
+                    return Ok(forbidden());
+                }
+                // Both control replies are definitive. EOF or a timeout leaves
+                // the same login available for an explicit retry.
+                let status = match gateway.logout(&target).await {
+                    Ok(()) => StatusCode::NO_CONTENT,
+                    Err(StatusCode::UNAUTHORIZED) => StatusCode::UNAUTHORIZED,
+                    Err(status) => return Ok(reply(status, Bytes::new())),
+                };
+                let mut response = clear_saved_session(&suffix, reply(status, Bytes::new()));
+                logout::clear(&suffix, response.headers_mut());
+                response
+            }
+            (&Method::GET | &Method::POST, "/player/login/dashboard") => match gateway {
+                // Logout on macOS is local. The next Play posts a dashboard
+                // without a native grant instead of the normal checktoken flow.
+                Some(g) if native_post && no_type && !auth::native_field_pair(&body) => {
+                    let target = match logout_handle {
+                        Some(handle) => {
+                            let entry = g.logouts.lookup(&suffix, &handle, saved.as_deref());
+                            if saved.is_some() && entry.is_none() {
+                                return Ok(reply(StatusCode::FORBIDDEN, Bytes::new()));
+                            }
+                            entry.map(|(_, token)| token)
+                        }
+                        None => saved,
+                    };
+                    if let Some(session) = target.as_deref() {
+                        match g.logout(session).await {
+                            Ok(()) | Err(StatusCode::UNAUTHORIZED) => (),
+                            Err(status) => return Ok(html(status, "Session service unavailable.")),
+                        }
                     }
-                    Err(StatusCode::TOO_MANY_REQUESTS) => {
-                        gate.metrics.inc_http_rejected();
-                        html(
-                            StatusCode::TOO_MANY_REQUESTS,
-                            "Too many attempts. Please try again later.",
-                        )
-                    }
-                    Err(status) => {
-                        html(status, r#"{"status":"error","message":"Login rejected."}"#)
+                    let mut page = clear_saved_session(
+                        &suffix,
+                        g.dashboard(false, form_cookie.as_deref(), &body),
+                    );
+                    logout::clear(&suffix, page.headers_mut());
+                    page
+                }
+                Some(g)
+                    if method == Method::POST
+                        && saved.is_none()
+                        && native_allowed
+                        && content_type_ok =>
+                {
+                    match g.native_resume(&body, ip, form_cookie.as_deref()).await {
+                        Ok(Some(browser)) => {
+                            let mut page = g.dashboard(true, form_cookie.as_deref(), &body);
+                            rotate(&g, &browser, old, page.headers_mut());
+                            page
+                        }
+                        Ok(None) => g.dashboard(false, form_cookie.as_deref(), &body),
+                        Err(status) => html(status, "Login unavailable."),
                     }
                 }
-            }
-            Some(_) => html(
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "Unsupported form encoding.",
-            ),
-            None => html(StatusCode::SERVICE_UNAVAILABLE, "Login unavailable."),
-        },
-        (&Method::GET | &Method::POST, "/player/growid/checktoken") => {
-            let mut response = reply(StatusCode::TEMPORARY_REDIRECT, Bytes::new());
-            response.headers_mut().insert(
-                header::LOCATION,
-                header::HeaderValue::from_static("/player/growid/validate/checktoken"),
-            );
-            response
-        }
-        (&Method::GET, "/player/growid/validate/checktoken") => html(
-            StatusCode::OK,
-            r#"{"status":"error","message":"Sign in again."}"#,
-        ),
-        (&Method::POST, "/player/growid/validate/checktoken") => match gateway {
-            Some(gateway) if saved.is_some() => match gateway
-                .refresh(ip, form_cookie.as_deref(), &body, saved.as_deref())
-                .await
-            {
-                Ok(result) => authenticated(&gateway, result, old),
-                Err(StatusCode::UNAUTHORIZED) if native_refresh => native_sign_in(&suffix),
-                Err(StatusCode::UNAUTHORIZED) => clear_saved_session(
-                    &suffix,
-                    html(
-                        StatusCode::OK,
-                        r#"{"status":"error","message":"Sign in again."}"#,
-                    ),
-                ),
-                Err(status) => html(
-                    status,
-                    r#"{"status":"error","message":"Login service unavailable."}"#,
-                ),
+                Some(g) => {
+                    let mut page = g.dashboard(
+                        saved.is_some() && method == Method::GET,
+                        form_cookie.as_deref(),
+                        &body,
+                    );
+                    if method == Method::GET {
+                        if let Some((id, _)) = logout_handle
+                            .as_deref()
+                            .and_then(|h| g.logouts.lookup(&suffix, h, saved.as_deref()))
+                        {
+                            page.headers_mut()
+                                .insert("nemo-logout-id", id.parse().unwrap());
+                        }
+                    }
+                    page
+                }
+                None => html(StatusCode::SERVICE_UNAVAILABLE, "Login unavailable."),
             },
-            _ => html(
+            (&Method::POST, "/player/growid/login/validate") => match gateway {
+                Some(gateway) if content_type_ok => {
+                    match gateway
+                        .login(&body, saved.as_deref(), form_cookie.as_deref(), ip)
+                        .await
+                    {
+                        Ok(result) => authenticated(&gateway, result, old),
+                        Err(StatusCode::UNAUTHORIZED)
+                            if form_urlencoded::parse(&body)
+                                .any(|(key, value)| key == "type" && value == "resume") =>
+                        {
+                            clear_saved_session(
+                                &suffix,
+                                gateway.dashboard(false, form_cookie.as_deref(), &[]),
+                            )
+                        }
+                        Err(StatusCode::TOO_MANY_REQUESTS) => {
+                            gate.metrics.inc_http_rejected();
+                            html(
+                                StatusCode::TOO_MANY_REQUESTS,
+                                "Too many attempts. Please try again later.",
+                            )
+                        }
+                        Err(status) => {
+                            html(status, r#"{"status":"error","message":"Login rejected."}"#)
+                        }
+                    }
+                }
+                Some(_) => html(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "Unsupported form encoding.",
+                ),
+                None => html(StatusCode::SERVICE_UNAVAILABLE, "Login unavailable."),
+            },
+            (&Method::GET | &Method::POST, "/player/growid/checktoken") => {
+                let mut response = reply(StatusCode::TEMPORARY_REDIRECT, Bytes::new());
+                response.headers_mut().insert(
+                    header::LOCATION,
+                    header::HeaderValue::from_static("/player/growid/validate/checktoken"),
+                );
+                response
+            }
+            (&Method::GET, "/player/growid/validate/checktoken") => html(
                 StatusCode::OK,
                 r#"{"status":"error","message":"Sign in again."}"#,
             ),
-        },
-        (&Method::GET, "/player/validate/close") => {
-            html(StatusCode::OK, "<script>window.close();</script>")
-        }
-        _ => reply(StatusCode::NOT_FOUND, Bytes::new()),
-    };
-    Ok(response)
+            (&Method::POST, "/player/growid/validate/checktoken") => match gateway {
+                Some(gateway) if saved.is_some() => match gateway
+                    .refresh(ip, form_cookie.as_deref(), &body, saved.as_deref())
+                    .await
+                {
+                    Ok(result) => authenticated(&gateway, result, old),
+                    Err(StatusCode::UNAUTHORIZED) if native_refresh => native_sign_in(&suffix),
+                    Err(StatusCode::UNAUTHORIZED) => clear_saved_session(
+                        &suffix,
+                        html(
+                            StatusCode::OK,
+                            r#"{"status":"error","message":"Sign in again."}"#,
+                        ),
+                    ),
+                    Err(status) => html(
+                        status,
+                        r#"{"status":"error","message":"Login service unavailable."}"#,
+                    ),
+                },
+                _ => html(
+                    StatusCode::OK,
+                    r#"{"status":"error","message":"Sign in again."}"#,
+                ),
+            },
+            (&Method::GET, "/player/validate/close") => {
+                html(StatusCode::OK, "<script>window.close();</script>")
+            }
+            _ => reply(StatusCode::NOT_FOUND, Bytes::new()),
+        };
+        Ok(response)
+    }
 }
 
 struct AuthTrace {
@@ -624,64 +651,6 @@ impl AuthTrace {
     }
 }
 
-fn read_pem(path: &Path, private: bool) -> io::Result<Vec<u8>> {
-    let file = std::fs::File::open(path)?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "PEM must be a regular file",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if private && metadata.permissions().mode() & 0o077 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "TLS key must be private",
-            ));
-        }
-    }
-    let limit = if private { 64 * 1024 } else { 1024 * 1024 };
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "PEM size exceeds limit",
-        ));
-    }
-    Ok(bytes)
-}
-
-fn load_tls(
-    cfg: &config::Config,
-) -> Result<(TlsAcceptor, i64), Box<dyn std::error::Error + Send + Sync>> {
-    let certificates = TlsCertManager::from_pem_bytes(
-        &read_pem(&cfg.certificate, false)?,
-        &read_pem(&cfg.private_key, true)?,
-        Arc::new(AcmeChallengeStore::new()),
-    )?;
-    for (name, material) in &cfg.sni {
-        certificates.set_domain_certificate(
-            name,
-            &read_pem(&material.certificate, false)?,
-            &read_pem(&material.private_key, true)?,
-        )?;
-    }
-    let mut tls = (*certificates.build_server_config(true)?).clone();
-    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs() as i64;
-    let remaining = certificates.earliest_expiry_remaining_secs(now);
-    if remaining <= 0 {
-        return Err("expired TLS identity".into());
-    }
-    Ok((TlsAcceptor::from(Arc::new(tls)), remaining))
-}
-
 #[cfg(unix)]
 fn signal(kind: tokio::signal::unix::SignalKind) -> io::Result<tokio::signal::unix::Signal> {
     tokio::signal::unix::signal(kind)
@@ -708,21 +677,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     }
     let cache = Arc::new(cache);
     let cfg = Arc::new(cfg);
-    let (mut acceptor, expiry) = load_tls(&cfg)?;
+    let loaded_tls = tls::load(&cfg)?;
+    let mut acceptor = loaded_tls.acceptor;
+    let mut tls_generation = 1u64;
     let gate = Arc::new(admission::Admission::new(
         &cfg.login_budget,
         &cfg.trusted_proxies,
+        cfg.limits.max_connections,
     )?);
     if check {
         cfg.discovery.build(cfg.game, &cfg.login_host)?;
         println!(
             "{}",
-            serde_json::json!({"event":"config_valid","sni":cfg.sni.len(),"tls_remaining_secs":expiry})
+            serde_json::json!({
+                "event":"config_valid",
+                "mode":cfg.deployment_mode.as_str(),
+                "sni":cfg.sni.len(),
+                "tls_remaining_secs":loaded_tls.remaining_secs,
+                "tls_status":tls::status_label(loaded_tls.status),
+                "mtls":loaded_tls.mtls,
+            })
         );
         return Ok(());
     }
 
-    gate.metrics.set_tls_expiry_remaining_secs(expiry);
+    gate.metrics
+        .set_tls_expiry_remaining_secs(loaded_tls.remaining_secs);
     let mut reload = JoinSet::new();
     #[cfg(unix)]
     let mut hup = signal(tokio::signal::unix::SignalKind::hangup())?;
@@ -737,7 +717,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let discovery = cfg.discovery.build(cfg.game, &authority)?;
     println!(
         "{}",
-        serde_json::json!({"event":"ready","listen":local.to_string()})
+        serde_json::json!({
+            "event":"ready",
+            "listen":local.to_string(),
+            "mode":cfg.deployment_mode.as_str(),
+            "version":env!("CARGO_PKG_VERSION"),
+        })
     );
     let gateway = cfg
         .control_socket
@@ -758,6 +743,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     };
     tokio::pin!(shutdown);
     let mut accepted = 0u64;
+    let limits = cfg.limits;
+    let handshake_timeout = Duration::from_millis(limits.handshake_timeout_ms);
     loop {
         tokio::select! {
             signal = &mut shutdown => { signal?; break; }
@@ -777,24 +764,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 std::future::pending::<()>().await;
             }, if reload.is_empty() => {
                 let cfg = cfg.clone();
-                reload.spawn_blocking(move || load_tls(&cfg));
+                reload.spawn_blocking(move || tls::load(&cfg));
             }
             Some(result) = reload.join_next() => {
-                let ok = if let Ok(Ok((next, expiry))) = result {
-                    acceptor = next;
-                    gate.metrics.set_tls_expiry_remaining_secs(expiry);
+                let ok = if let Ok(Ok(next)) = result {
+                    acceptor = next.acceptor;
+                    tls_generation = tls_generation.saturating_add(1);
+                    gate.metrics.set_tls_expiry_remaining_secs(next.remaining_secs);
                     true
                 } else {
                     gate.metrics.record_error(comfort_core::ErrorKind::Tls);
                     false
                 };
-                println!("{}", serde_json::json!({"event":"tls_reload","ok":ok}));
+                println!(
+                    "{}",
+                    serde_json::json!({"event":"tls_reload","ok":ok,"tls_generation":tls_generation})
+                );
             }
             Some(result) = tasks.join_next() => {
                 if result.is_err() { gate.metrics.record_error(comfort_core::ErrorKind::Internal); }
                 gate.metrics.set_active_connections(tasks.len() as u64);
             }
-            incoming = listener.accept(), if tasks.len() < CONNECTIONS => {
+            incoming = listener.accept(), if tasks.len() < limits.max_connections => {
                 let (tcp, peer) = incoming?;
                 if !gate.connect(peer.ip(), tasks.len()) { continue; }
                 gate.metrics.set_active_connections(tasks.len() as u64 + 1);
@@ -809,12 +800,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 tasks.spawn(async move {
                     let tls = tokio::select! {
                         _ = stopping.changed() => return,
-                        result = timeout(HANDSHAKE_TIMEOUT, acceptor.accept(tcp)) => match result {
+                        result = timeout(handshake_timeout, acceptor.accept(tcp)) => match result {
                             Ok(Ok(tls)) => tls,
                             _ => { gate.metrics.record_error(comfort_core::ErrorKind::Tls); return; }
                         }
                     };
-                    let edge = Edge { discovery, gateway, trace_budget, gate, cache };
+                    let edge = Edge { discovery, gateway, trace_budget, gate, cache, limits };
                     edge.serve(tls, peer.ip(), stopping).await;
                 });
             }
@@ -833,12 +824,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     Ok(())
 }
 
+#[derive(Clone)]
 struct Edge {
     discovery: discovery::Discovery,
     gateway: Option<Arc<auth::Gateway>>,
     trace_budget: Arc<AtomicUsize>,
     gate: Arc<admission::Admission>,
     cache: Arc<cache::Cache>,
+    limits: config::RuntimeLimits,
 }
 
 impl Edge {
@@ -848,32 +841,29 @@ impl Edge {
         ip: std::net::IpAddr,
         mut stopping: tokio::sync::watch::Receiver<bool>,
     ) {
-        let Self {
-            discovery,
-            gateway,
-            trace_budget,
-            gate,
-            cache,
-        } = self;
+        let limits = self.limits;
+        let request_timeout = Duration::from_millis(limits.request_timeout_ms);
         let h2 = tls.get_ref().1.alpn_protocol() == Some(b"h2");
-        let metrics = gate.clone();
+        let metrics = self.gate.clone();
         let mut http = http1::Builder::new();
         http.timer(TokioTimer::new())
-            .header_read_timeout(REQUEST_TIMEOUT)
-            .max_buf_size(8192)
+            .header_read_timeout(request_timeout)
+            .max_buf_size(limits.max_header_bytes.max(8192))
             .keep_alive(true);
         let count = AtomicUsize::new(0);
         let downloads = stream::Pool::new();
+        let max_req = limits.http1_max_requests.saturating_sub(1);
+        let edge = Arc::new(self);
         let service = service_fn(move |mut request: Request<Incoming>| {
             let started = std::time::Instant::now();
-            let observer = gate.clone();
-            let last = count.fetch_add(1, Ordering::Relaxed) >= 15;
+            let edge = edge.clone();
+            let last = count.fetch_add(1, Ordering::Relaxed) >= max_req;
             let budget = if is_auth_post(&request) {
-                auth_budget()
+                auth_budget(request_timeout)
             } else {
-                REQUEST_TIMEOUT
+                request_timeout
             };
-            let mut trace = AuthTrace::reserve(&request, &trace_budget);
+            let mut trace = AuthTrace::reserve(&request, &edge.trace_budget);
             let valid = normalize_authority(&mut request);
             let asset =
                 request.method() == Method::GET && request.uri().path().starts_with("/cache/");
@@ -885,28 +875,16 @@ impl Edge {
             if asset && lease.is_none() {
                 request.extensions_mut().insert(stream::Busy);
             }
-            let discovery = discovery.clone();
-            let gateway = gateway.clone();
-            let cache = cache.clone();
             async move {
                 let mut response = if !valid {
                     reply(StatusCode::BAD_REQUEST, Bytes::new())
                 } else {
-                    let work = route(
-                        request,
-                        discovery,
-                        gateway,
-                        observer.clone(),
-                        ip,
-                        cache,
-                        &mut trace,
-                    );
-                    timeout(budget, work)
+                    timeout(budget, edge.route(request, ip, &mut trace))
                         .await
                         .unwrap_or_else(|_| Ok(reply(StatusCode::REQUEST_TIMEOUT, Bytes::new())))?
                 };
                 let elapsed = started.elapsed();
-                observer.observe(elapsed);
+                edge.gate.observe(elapsed);
                 if let Some(trace) = trace {
                     trace.finish(&response, elapsed);
                 }
@@ -921,6 +899,8 @@ impl Edge {
                 stream::Body::wrap(response, lease).await
             }
         });
+        let idle = Duration::from_secs(limits.connection_idle_secs);
+        let drain_budget = auth_budget(request_timeout);
         macro_rules! drain {
             ($connection:expr) => {{
                 let connection = $connection;
@@ -928,7 +908,7 @@ impl Edge {
                 let result = tokio::select! {
                     result = &mut connection => Some(result),
                     _ = stopping.changed() => None,
-                    _ = tokio::time::sleep(Duration::from_secs(15)) => None,
+                    _ = tokio::time::sleep(idle) => None,
                 };
                 if let Some(result) = result {
                     if result.is_err() {
@@ -938,7 +918,7 @@ impl Edge {
                     }
                 } else {
                     connection.as_mut().graceful_shutdown();
-                    let _ = timeout(auth_budget(), connection).await;
+                    let _ = timeout(drain_budget, connection).await;
                 }
             }};
         }
@@ -946,8 +926,8 @@ impl Edge {
         if h2 {
             let mut builder = http2::Builder::new(TokioExecutor::new());
             builder
-                .max_concurrent_streams(8)
-                .max_header_list_size(8192)
+                .max_concurrent_streams(limits.http2_max_streams)
+                .max_header_list_size(limits.max_header_bytes as u32)
                 .initial_stream_window_size(8192)
                 .max_send_buf_size(65536)
                 .max_pending_accept_reset_streams(16)

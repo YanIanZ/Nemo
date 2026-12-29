@@ -1,4 +1,8 @@
-"""Local TLS discovery for authorized Kelp client testing."""
+"""Loopback-only compatibility reference for local Kelp discovery checking.
+
+Production and QA traffic MUST use the authoritative Rust `nemo` runtime.
+This script intentionally binds 127.0.0.1 only and implements legacy unversioned framing.
+"""
 import argparse
 import hmac
 import json
