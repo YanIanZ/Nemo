@@ -1,4 +1,4 @@
-use std::{io, path::PathBuf};
+use std::{fmt, io, path::PathBuf};
 
 use hyper::StatusCode;
 use rand::{distributions::Alphanumeric, Rng};
@@ -8,19 +8,26 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
 };
+use zeroize::Zeroizing;
 
 // Kelp permits 10 seconds per operation and pauses 100 ms between requests.
 pub const CONTROL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(11);
 
 pub struct LoginResult {
-    pub ticket: String,
-    pub refresh: Option<String>,
+    pub ticket: Zeroizing<String>,
+    pub refresh: Option<Zeroizing<String>>,
+}
+
+impl fmt::Debug for LoginResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LoginResult([REDACTED])")
+    }
 }
 
 impl LoginResult {
     pub fn body(&self) -> String {
         serde_json::json!({
-            "status": "success", "message": "Account validated.", "token": self.ticket,
+            "status": "success", "message": "Account validated.", "token": &*self.ticket,
             "url": "", "accountType": "growtopia", "accountAge": 2,
         })
         .to_string()
@@ -56,6 +63,12 @@ pub struct Credentials<'a> {
     pub suffix: &'a str,
     pub saved: Option<&'a str>,
     pub handle: Option<&'a str>,
+}
+
+impl fmt::Debug for Credentials<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Credentials([REDACTED])")
+    }
 }
 
 pub fn credentials(headers: &hyper::HeaderMap) -> Result<Credentials<'_>, StatusCode> {
@@ -104,6 +117,29 @@ fn cookie<'a>(headers: &'a hyper::HeaderMap, prefix: &str) -> Result<Option<&'a 
         }
     }
     Ok(found)
+}
+
+// Strict, non-lossy application/x-www-form-urlencoded decoder into zeroized buffer.
+fn decode_form_value(raw: &[u8]) -> Result<Zeroizing<String>, StatusCode> {
+    let mut buf = Zeroizing::new(raw.to_vec());
+    for i in 0..buf.len() {
+        if buf[i] == b'%'
+            && !buf
+                .get(i + 1..i + 3)
+                .is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit))
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if buf[i] == b'+' {
+            buf[i] = b' ';
+        }
+    }
+    let decoded = Zeroizing::new(percent_encoding::percent_decode(&buf).collect::<Vec<_>>());
+    let text = std::str::from_utf8(&decoded).map_err(|_| StatusCode::BAD_REQUEST)?;
+    if text.chars().any(char::is_control) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(Zeroizing::new(text.to_owned()))
 }
 
 #[test]
@@ -200,11 +236,20 @@ fn refresh_shapes_are_fixed_labels() {
 
 pub struct Gateway {
     pub logouts: crate::logout::Logouts,
+    pub attempts: crate::identity::Attempts,
     devices: crate::device::Guard,
     socket: PathBuf,
     worker: tokio::sync::Semaphore,
     authority: String,
     redirects: std::sync::Mutex<std::collections::HashMap<[u8; 32], std::time::Instant>>,
+}
+
+impl fmt::Debug for Gateway {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Gateway")
+            .field("authority", &self.authority)
+            .finish_non_exhaustive()
+    }
 }
 
 // Versioned op 5 is logout. Never retry native resume with a legacy frame.
@@ -241,10 +286,12 @@ impl Gateway {
         body: &[u8],
         ip: std::net::IpAddr,
         form: Option<&str>,
-    ) -> Result<Option<String>, StatusCode> {
+    ) -> Result<Option<Zeroizing<String>>, StatusCode> {
         let Some((name, grant)) = native_fields(body) else {
             return Ok(None);
         };
+        let normalized = crate::identity::Username::parse(name)?;
+        let (acct, sub, _) = self.attempts.check(&normalized, ip)?;
         let key = form
             .map(str::to_owned)
             .unwrap_or_else(|| rand::random::<u128>().to_string());
@@ -254,11 +301,14 @@ impl Gateway {
             .worker
             .try_acquire()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        match self
+        let outcome = self
             .operation(NATIVE_RESUME, name.as_bytes(), grant.as_bytes())
-            .await
-        {
-            Ok(result) if cookie_safe(&result.ticket) => Ok(Some(result.ticket)),
+            .await;
+        match outcome {
+            Ok(result) if cookie_safe(&result.ticket) => {
+                self.attempts.finish(acct, sub, None, StatusCode::OK);
+                Ok(Some(result.ticket))
+            }
             Ok(_) => Err(StatusCode::BAD_GATEWAY),
             Err(StatusCode::UNAUTHORIZED) => Ok(None),
             Err(status) => Err(status),
@@ -269,6 +319,7 @@ impl Gateway {
         Self {
             socket,
             worker: tokio::sync::Semaphore::new(1),
+            attempts: crate::identity::Attempts::new(),
             devices: crate::device::Guard::new(),
             authority,
             logouts: Default::default(),
@@ -367,14 +418,22 @@ impl Gateway {
         saved: Option<&str>,
         cookie: Option<&str>,
         ip: std::net::IpAddr,
+        country: Option<&str>,
     ) -> Result<LoginResult, StatusCode> {
+        if body.is_empty() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
         let mut form = std::collections::BTreeMap::new();
-        for (key, value) in form_urlencoded::parse(body) {
-            if !matches!(key.as_ref(), "_token" | "growId" | "password" | "type")
-                || form.insert(key, value).is_some()
-            {
+        for pair in body.split(|&b| b == b'&') {
+            let pos = pair
+                .iter()
+                .position(|&b| b == b'=')
+                .ok_or(StatusCode::BAD_REQUEST)?;
+            let key = std::str::from_utf8(&pair[..pos]).map_err(|_| StatusCode::BAD_REQUEST)?;
+            if !matches!(key, "_token" | "growId" | "password" | "type") || form.contains_key(key) {
                 return Err(StatusCode::BAD_REQUEST);
             }
+            form.insert(key, decode_form_value(&pair[pos + 1..])?);
         }
         let token = form.get("_token").ok_or(StatusCode::FORBIDDEN)?;
         if !bool::from(
@@ -384,38 +443,48 @@ impl Gateway {
         ) {
             return Err(StatusCode::FORBIDDEN);
         }
-        if form.get("type").is_some_and(|value| value == "resume") {
+        if form
+            .get("type")
+            .is_some_and(|value| value.as_str() == "resume")
+        {
+            if form.len() != 2 {
+                return Err(StatusCode::BAD_REQUEST);
+            }
             self.devices.check(ip, token, false)?;
             return self.resume(saved).await;
         }
-        let name = form
-            .get("growId")
-            .ok_or(StatusCode::BAD_REQUEST)?
-            .as_bytes();
+        let raw_name = form.get("growId").ok_or(StatusCode::BAD_REQUEST)?;
+        let normalized = crate::identity::Username::parse(raw_name)?;
+        let name = raw_name.as_bytes();
         let password = form
             .get("password")
             .ok_or(StatusCode::BAD_REQUEST)?
             .as_bytes();
-        if !(3..=20).contains(&name.len())
-            || !name.iter().all(u8::is_ascii_alphanumeric)
-            || !(12..=128).contains(&password.len())
-            || std::str::from_utf8(password).is_err()
-        {
+        if !(12..=128).contains(&password.len()) {
             return Err(StatusCode::BAD_REQUEST);
         }
-        let action = form.get("type").map(|value| value.as_ref());
+        let action = form.get("type").map(|value| value.as_str());
         if !matches!(action, Some("reg" | "log")) {
             return Err(StatusCode::BAD_REQUEST);
         }
+        // Account & subnet brute-force / spray checks run before touching the Kelp Argon2id worker.
+        let (account_tag, subnet_tag, _) = self.attempts.check(&normalized, ip)?;
         self.devices.check(ip, token, action == Some("reg"))?;
         let _permit = self
             .worker
             .try_acquire()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-        if action == Some("reg") {
-            self.operation(1, name, password).await?;
+        let result = async {
+            if action == Some("reg") {
+                self.operation(1, name, password).await?;
+            }
+            self.operation(3, name, password).await
         }
-        self.operation(3, name, password).await
+        .await;
+        let status = result.as_ref().map_or_else(|&e| e, |_| StatusCode::OK);
+        self.attempts
+            .finish(account_tag, subnet_tag, country, status);
+        result
     }
 
     pub async fn refresh(
@@ -534,7 +603,7 @@ impl Gateway {
                 ));
             }
             return Ok(Some(LoginResult {
-                ticket: String::new(),
+                ticket: Zeroizing::new(String::new()),
                 refresh: None,
             }));
         }
@@ -562,14 +631,14 @@ impl Gateway {
     }
 
     #[cfg(unix)]
-    async fn read_token(stream: &mut UnixStream, length: u8) -> io::Result<String> {
+    async fn read_token(stream: &mut UnixStream, length: u8) -> io::Result<Zeroizing<String>> {
         if !(1..=128).contains(&length) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "invalid Kelp reply",
             ));
         }
-        let mut token = vec![0; length as usize];
+        let mut token = Zeroizing::new(vec![0; length as usize]);
         stream.read_exact(&mut token).await?;
         if !token.iter().all(|byte| (33..=126).contains(byte)) {
             return Err(io::Error::new(
@@ -577,7 +646,9 @@ impl Gateway {
                 "invalid Kelp token",
             ));
         }
-        String::from_utf8(token).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+        let parsed = std::str::from_utf8(&token)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok(Zeroizing::new(parsed.to_owned()))
     }
 
     #[cfg(not(unix))]
@@ -593,6 +664,43 @@ impl Gateway {
 mod tests {
     use super::*;
     use tokio::net::UnixListener;
+
+    #[test]
+    fn strict_form_decoding_and_secret_debug_redaction() {
+        for bad in [
+            b"%".as_slice(),
+            b"%0",
+            b"%xz",
+            b"%FF",
+            b"%00",
+            b"a%0Db",
+            b"a%0Ab",
+        ] {
+            assert_eq!(decode_form_value(bad), Err(StatusCode::BAD_REQUEST));
+        }
+        assert_eq!(decode_form_value(b"ab+%2B%25").unwrap().as_str(), "ab +%");
+
+        let result = LoginResult {
+            ticket: Zeroizing::new("secret-ticket-123".into()),
+            refresh: Some(Zeroizing::new("secret-refresh-456".into())),
+        };
+        let gateway = Gateway::new("/tmp/secret.sock".into(), "localhost".into());
+        let creds = Credentials {
+            suffix: "-secret",
+            saved: Some("secret-session"),
+            handle: Some("secret-handle"),
+        };
+        let debug_dump = format!("{result:?} {gateway:?} {creds:?}");
+        for forbidden in [
+            "secret-ticket-123",
+            "secret-refresh-456",
+            "secret.sock",
+            "secret-session",
+            "secret-handle",
+        ] {
+            assert!(!debug_dump.contains(forbidden));
+        }
+    }
 
     #[tokio::test]
     async fn malformed_control_responses_fail_closed() {

@@ -24,6 +24,12 @@ struct Entry {
 #[derive(Default)]
 pub struct Logouts(Mutex<VecDeque<Entry>>);
 
+impl std::fmt::Debug for Logouts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Logouts { .. }")
+    }
+}
+
 fn random() -> String {
     rand::rngs::OsRng
         .sample_iter(Alphanumeric)

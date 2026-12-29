@@ -136,6 +136,16 @@ fn cidr_is_loopback_only(raw: &str) -> bool {
     }
 }
 
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("deployment_mode", &self.deployment_mode)
+            .field("listen", &self.listen)
+            .field("login_host", &self.login_host)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Config {
     pub fn authority(&self, bound_port: u16) -> String {
         let port = self.login_port.map_or(bound_port, |p| p.get());

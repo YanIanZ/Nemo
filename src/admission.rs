@@ -89,7 +89,7 @@ impl Admission {
         self.latency[bucket].fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn report(&self) {
+    pub fn report(&self, account_security: Option<serde_json::Value>) {
         println!(
             "{}",
             serde_json::json!({
@@ -99,6 +99,7 @@ impl Admission {
                 "prometheus":self.metrics.render_prometheus_with_shield(&self.connections),
                 "request_ip_drops":self.requests.snapshot().dropped_ip_rate,
                 "login_ip_drops":self.login.snapshot().dropped_ip_rate,
+                "account_security":account_security,
             })
         );
     }

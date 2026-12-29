@@ -4,7 +4,7 @@ resolver = "2"
 [package]
 name = "nemo"
 default-run = "nemo"
-version = "0.2.0-alpha"
+version = "0.3.0-alpha"
 edition = "2021"
 license-file = "LICENSE"
 publish = false

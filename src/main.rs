@@ -4,6 +4,7 @@ mod cache;
 mod config;
 mod device;
 mod discovery;
+mod identity;
 mod logout;
 mod origin;
 mod pulse;
@@ -526,7 +527,7 @@ impl Edge {
             (&Method::POST, "/player/growid/login/validate") => match gateway {
                 Some(gateway) if content_type_ok => {
                     match gateway
-                        .login(&body, saved.as_deref(), form_cookie.as_deref(), ip)
+                        .login(&body, saved.as_deref(), form_cookie.as_deref(), ip, None)
                         .await
                     {
                         Ok(result) => authenticated(&gateway, result, old),
@@ -754,7 +755,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 #[cfg(not(unix))]
                 std::future::pending::<()>().await;
             } => {
-                gate.report();
+                gate.report(gateway.as_ref().map(|g| g.attempts.snapshot()));
                 pulse::report();
             },
             _ = async {
@@ -816,7 +817,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     stop.send_replace(true);
     while tasks.join_next().await.is_some() {}
     gate.metrics.set_active_connections(0);
-    gate.report();
+    gate.report(gateway.as_ref().map(|g| g.attempts.snapshot()));
     println!(
         "{}",
         serde_json::json!({"event":"shutdown","accepted":accepted})

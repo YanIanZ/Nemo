@@ -21,6 +21,12 @@ pub struct Guard {
     state: Mutex<State>,
 }
 
+impl std::fmt::Debug for Guard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Guard { .. }")
+    }
+}
+
 fn network(ip: IpAddr) -> Vec<u8> {
     match ip.to_canonical() {
         IpAddr::V4(v) => v.octets().to_vec(),
