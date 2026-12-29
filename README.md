@@ -219,3 +219,29 @@ the 16 MiB total. Use only files you have permission to distribute.
 
 The dashboard accepts 3–20 ASCII letters or digits. Kelp keeps registered
 capitalization and treats case variants as the same account.
+
+## Internal delivery preview
+
+Start with [the audit](docs/DELIVERY_AUDIT.md), [item authoring and compilation](ITEM_REGISTRY.md),
+[CDN](CDN.md), [delta updates](DELTA.md), [Kelp synchronization](KELP_INTEGRATION.md),
+[staging](DEPLOYMENT.md) and [measurements](PERFORMANCE.md).
+Custom NEMO v1 clients opt in separately. Native catalogs remain opaque.
+The internal Comfort branch is pinned by revision. Do not publish its contents.
+
+Use Rust with File::try_lock support, authorized Git access and a Unix host.
+Use Python with OpenSSL TLS 1.3, curl with HTTP/2, OpenSSL CLI and ripgrep.
+Run from this workspace with an explicit target directory.
+
+```sh
+export CARGO_TARGET_DIR="$PWD/target"
+cargo build --locked --bins --example sync
+cargo test --locked --all-features
+cargo clippy --locked --all-features --all-targets -- -D warnings
+D=$CARGO_TARGET_DIR/debug
+python3 -B tests/delivery.py "$D"
+for t in range pulse stream origin_qa; do python3 -B "tests/$t.py" "$D/nemo"; done
+bash tests/https.sh "$D/nemo"
+```
+
+The local admin API is the nemo-registry binary. The HTTPS server never
+needs a signing key. Keep staging and production stores separate.

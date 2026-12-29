@@ -51,3 +51,12 @@ using new cookie jars and an untrusted forwarding header.
 Pinned Comfort security/1.4-internal at c63b015. Package metadata still reports 1.2.0-rc.1.
 
 Internal QA upgraded Comfort security/1.4-internal from c63b015 to 418e75e. Cargo metadata remains 1.2.0-rc.1. No public release.
+
+## Internal delivery preview (unreleased)
+
+- Added the local item compiler, signed snapshots, immutable release history,
+  guarded rollback, verified replication and Kelp activation API.
+- Added content-addressed paths, conditional ranges, bounded streaming and
+  opt-in NMD1 patches with integrity checks and full download recovery.
+- Added Pulse route timing, isolated REEF and HTTPS regression tests and
+  local benchmarks. The custom catalog requires an opted-in client.
