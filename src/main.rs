@@ -67,7 +67,7 @@ fn html(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
     );
     headers.insert(
         header::REFERRER_POLICY,
-        header::HeaderValue::from_static("no-referrer"),
+        header::HeaderValue::from_static("same-origin"),
     );
     response
 }
