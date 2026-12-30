@@ -42,6 +42,30 @@ fn valid_hash(h: &str) -> bool {
         && h.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
+fn supported_asset_extension(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(
+        ext,
+        "png" | "webp" | "rttex" | "ogg" | "wav" | "json" | "bin" | "txt" | "dat" | "bundle"
+    )
+}
+
+fn validate_asset_payload(name: &str, data: &[u8]) -> Result<Option<(u32, u32)>> {
+    check(!data.is_empty() && data.len() <= 4 * M && supported_asset_extension(name))?;
+    if name.ends_with(".png") {
+        // Require valid PNG signature + IHDR chunk and bounded dimensions (1..=4096).
+        const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+        check(data.len() >= 24 && &data[..8] == PNG_SIG && &data[12..16] == b"IHDR")?;
+        let width = u32::from_be_bytes(data[16..20].try_into().unwrap());
+        let height = u32::from_be_bytes(data[20..24].try_into().unwrap());
+        check((1..=4096).contains(&width) && (1..=4096).contains(&height))?;
+        return Ok(Some((width, height)));
+    }
+    Ok(None)
+}
+
 fn label(s: &str) -> bool {
     (1..=80).contains(&s.len())
         && !s.starts_with('.')
@@ -279,7 +303,8 @@ impl Source {
         ];
         for (name, h) in m.assets {
             let v = blob(&h, remaining.min(4 * M))?;
-            check(!v.is_empty() && digest(&v) == h)?;
+            validate_asset_payload(&name, &v)?;
+            check(digest(&v) == h)?;
             remaining -= v.len();
             files.push((format!("registry/assets/{name}"), v));
         }
@@ -369,6 +394,7 @@ fn update(
             assets: BTreeMap::new(),
         };
         let mut blobs = Vec::new();
+        let mut png_dims = BTreeMap::new();
         let mut budget = 15 * M - dat.len() - 64;
         for name in c
             .items
@@ -382,11 +408,21 @@ fn update(
                 &input.with_file_name("assets").join(name),
                 budget.min(4 * M),
             )?;
-            check(!v.is_empty())?;
+            if let Some(dims) = validate_asset_payload(name, &v)? {
+                png_dims.insert(name.clone(), dims);
+            }
             budget -= v.len();
             let h = digest(&v);
             blobs.push((h.clone(), v));
             m.assets.insert(name.clone(), h);
+        }
+        // Verify sprite coordinates fit within PNG dimensions when PNG textures are used.
+        for item in &c.items {
+            if let (Some(tex), Some([sx, sy])) = (&item.texture, item.sprite) {
+                if let Some(&(w, h)) = png_dims.get(tex) {
+                    check(u32::from(sx) < w && u32::from(sy) < h)?;
+                }
+            }
         }
         let json = serde_json::to_vec(&m)?;
         check(json.len() <= M)?;

@@ -230,7 +230,7 @@ impl Edge {
         let discovery = &self.discovery;
         let gateway = self.gateway.clone();
         let gate = &self.gate;
-        let cache = &self.cache;
+        let cache = self.cache.read().unwrap_or_else(|e| e.into_inner()).clone();
         let limits = self.limits;
         let local_peer = ip.is_loopback();
         let Some(peer_id) = gate.resolve_peer(ip, request.headers()) else {
@@ -276,21 +276,19 @@ impl Edge {
                     gate.metrics.is_ready() && gateway.as_ref().is_none_or(|g| g.socket_ready());
                 return Ok(health_response(ready, head));
             }
-            if !head {
-                if let Some(key) = request.uri().path().strip_prefix("/cache/") {
-                    if request.extensions().get::<stream::Busy>().is_some() {
-                        gate.metrics.inc_http_rejected();
-                        let mut busy = reply(StatusCode::SERVICE_UNAVAILABLE, Bytes::new());
-                        busy.headers_mut()
-                            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
-                        busy.headers_mut().insert(
-                            header::CONNECTION,
-                            header::HeaderValue::from_static("close"),
-                        );
-                        return Ok(busy);
-                    }
-                    return Ok(cache.get(key, request.headers()).await);
+            if let Some(key) = request.uri().path().strip_prefix("/cache/") {
+                if !head && request.extensions().get::<stream::Busy>().is_some() {
+                    gate.metrics.inc_http_rejected();
+                    let mut busy = reply(StatusCode::SERVICE_UNAVAILABLE, Bytes::new());
+                    busy.headers_mut()
+                        .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+                    busy.headers_mut().insert(
+                        header::CONNECTION,
+                        header::HeaderValue::from_static("close"),
+                    );
+                    return Ok(busy);
                 }
+                return Ok(cache.serve(key, request.headers(), head).await);
             }
         }
         let dashboard = request.uri().path() == "/player/login/dashboard";
@@ -692,6 +690,23 @@ fn signal(kind: tokio::signal::unix::SignalKind) -> io::Result<tokio::signal::un
     tokio::signal::unix::signal(kind)
 }
 
+fn load_cache(
+    cfg: &config::Config,
+) -> Result<Arc<cache::Cache>, Box<dyn std::error::Error + Send + Sync>> {
+    let mut cache = cache::Cache::load(
+        &cfg.cache,
+        cfg.cache_origin.as_ref(),
+        cfg.items_dat.as_deref(),
+        cfg.deployment_mode == config::DeploymentMode::Local,
+    )?;
+    if let Some(source) = &cfg.registry {
+        cache.add_release(source.delivery(cfg.registry_delta.as_ref())?)?;
+    } else if cfg.registry_delta.is_some() {
+        return Err("registry_delta requires registry".into());
+    }
+    Ok(Arc::new(cache))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -700,18 +715,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         [flag, path] if flag == "--check-config" => (path, true),
         _ => return Err("usage: nemo [--check-config] CONFIG.json".into()),
     };
-    let cfg = config::Config::load(Path::new(path))?;
-    let mut cache = cache::Cache::load(
-        &cfg.cache,
-        cfg.cache_origin.as_ref(),
-        cfg.items_dat.as_deref(),
-    )?;
-    if let Some(source) = &cfg.registry {
-        cache.add_release(source.delivery(cfg.registry_delta.as_ref())?)?;
-    } else if cfg.registry_delta.is_some() {
-        return Err("registry_delta requires registry".into());
-    }
-    let cache = Arc::new(cache);
+    let config_path = Path::new(path).to_path_buf();
+    let cfg = config::Config::load(&config_path)?;
+    let cache = Arc::new(std::sync::RwLock::new(load_cache(&cfg)?));
     let cfg = Arc::new(cfg);
     let loaded_tls = tls::load(&cfg)?;
     let mut acceptor = loaded_tls.acceptor;
@@ -815,21 +821,46 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 std::future::pending::<()>().await;
             }, if reload.is_empty() => {
                 let cfg = cfg.clone();
-                reload.spawn_blocking(move || tls::load(&cfg));
+                let config_path = config_path.clone();
+                reload.spawn_blocking(move || {
+                    let tls_res = tls::load(&cfg);
+                    let cache_res = config::Config::load(&config_path)
+                        .ok()
+                        .and_then(|next_cfg| load_cache(&next_cfg).ok());
+                    (tls_res, cache_res)
+                });
             }
             Some(result) = reload.join_next() => {
-                let ok = if let Ok(Ok(next)) = result {
-                    acceptor = next.acceptor;
-                    tls_generation = tls_generation.saturating_add(1);
-                    gate.metrics.set_tls_expiry_remaining_secs(next.remaining_secs);
-                    true
-                } else {
-                    gate.metrics.record_error(comfort_core::ErrorKind::Tls);
-                    false
+                let mut cache_reloaded = false;
+                let ok = match result {
+                    Ok((tls_res, cache_res)) => {
+                        if let Some(next_cache) = cache_res {
+                            *cache.write().unwrap_or_else(|e| e.into_inner()) = next_cache;
+                            cache_reloaded = true;
+                        }
+                        if let Ok(next) = tls_res {
+                            acceptor = next.acceptor;
+                            tls_generation = tls_generation.saturating_add(1);
+                            gate.metrics.set_tls_expiry_remaining_secs(next.remaining_secs);
+                            true
+                        } else {
+                            gate.metrics.record_error(comfort_core::ErrorKind::Tls);
+                            false
+                        }
+                    }
+                    Err(_) => {
+                        gate.metrics.record_error(comfort_core::ErrorKind::Tls);
+                        false
+                    }
                 };
                 println!(
                     "{}",
-                    serde_json::json!({"event":"tls_reload","ok":ok,"tls_generation":tls_generation})
+                    serde_json::json!({
+                        "event":"tls_reload",
+                        "ok":ok,
+                        "tls_generation":tls_generation,
+                        "zy_cache_reloaded":cache_reloaded,
+                    })
                 );
             }
             Some(result) = tasks.join_next() => {
@@ -887,7 +918,7 @@ struct Edge {
     gateway: Option<Arc<auth::Gateway>>,
     trace_budget: Arc<AtomicUsize>,
     gate: Arc<admission::Admission>,
-    cache: Arc<cache::Cache>,
+    cache: Arc<std::sync::RwLock<Arc<cache::Cache>>>,
     limits: config::RuntimeLimits,
     downloads: stream::GlobalPool,
 }

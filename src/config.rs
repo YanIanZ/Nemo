@@ -301,7 +301,10 @@ impl Config {
 #[serde(deny_unknown_fields)]
 pub struct Origin {
     pub address: SocketAddr,
-    pub ca: PathBuf,
+    pub ca: Option<PathBuf>,
+    pub host: Option<String>,
+    pub prefix: Option<String>,
+    pub max_bytes: Option<usize>,
     pub keys: Vec<String>,
 }
 

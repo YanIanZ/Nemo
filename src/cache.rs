@@ -1,4 +1,5 @@
-//! Explicit startup manifest. Request paths never reach the filesystem.
+//! 4-Layer CDN origin & content delivery store.
+//! Request paths never touch the filesystem directly; only allowlisted keys, signed releases and pinned origins are served.
 use super::{header, reply, Bytes, Full, Response, StatusCode};
 use sha2::{Digest, Sha256};
 use std::{
@@ -6,6 +7,7 @@ use std::{
     fs::File,
     io::{self, Read},
     path::PathBuf,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 const TOTAL: usize = 16 * 1024 * 1024;
@@ -15,6 +17,8 @@ pub(crate) const FILE: usize = 4 * 1024 * 1024;
 pub(crate) struct Asset {
     body: Bytes,
     tag: header::HeaderValue,
+    modified_secs: u64,
+    last_modified: header::HeaderValue,
 }
 
 pub struct Cache {
@@ -24,17 +28,73 @@ pub struct Cache {
     remaining: usize,
 }
 
+fn truncate_to_seconds(time: SystemTime) -> (u64, header::HeaderValue) {
+    let secs = time
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let rounded = UNIX_EPOCH + Duration::from_secs(secs);
+    let formatted = httpdate::fmt_http_date(rounded);
+    (
+        secs,
+        header::HeaderValue::from_str(&formatted).expect("RFC 7231 HTTP-date"),
+    )
+}
+
 impl Asset {
+    #[cfg(test)]
     pub(crate) fn new(body: Bytes) -> Self {
+        Self::with_modified(body, SystemTime::now())
+    }
+
+    pub(crate) fn with_modified(body: Bytes, modified: SystemTime) -> Self {
         use std::fmt::Write;
         let mut digest = String::with_capacity(64);
         for byte in Sha256::digest(&body) {
             write!(digest, "{byte:02x}").unwrap();
         }
+        let (modified_secs, last_modified) = truncate_to_seconds(modified);
         Self {
             body,
             tag: format!(r#""{digest}""#).parse().unwrap(),
+            modified_secs,
+            last_modified,
         }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.body.len()
+    }
+}
+
+fn content_type_for(key: &str) -> &'static str {
+    if key.starts_with("sha256/") || key.starts_with("gtps-item-dat/") {
+        return "application/octet-stream";
+    }
+    match key.rsplit_once('.').map(|(_, ext)| ext) {
+        Some("json") => "application/json",
+        Some("png") => "image/png",
+        Some("webp") => "image/webp",
+        Some("ogg") => "audio/ogg",
+        Some("wav") => "audio/wav",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn cache_policy_for(key: &str, status: StatusCode) -> (&'static str, &'static str) {
+    if key.starts_with("sha256/") && status != StatusCode::RANGE_NOT_SATISFIABLE {
+        (
+            "public, max-age=31536000, immutable",
+            "public, max-age=31536000, immutable",
+        )
+    } else if key == "registry/manifest.json" || key == "registry/signature.bin" {
+        (
+            "public, no-cache, must-revalidate",
+            "public, max-age=5, must-revalidate",
+        )
+    } else {
+        ("private, no-cache", "no-store")
     }
 }
 
@@ -61,14 +121,19 @@ fn configurable(key: &str) -> bool {
 }
 
 // Hash aliases, duplicate bodies and byte ranges share a single backing allocation.
-fn insert(assets: &mut BTreeMap<String, Asset>, key: String, bytes: Vec<u8>) -> io::Result<()> {
+fn insert(
+    assets: &mut BTreeMap<String, Asset>,
+    key: String,
+    bytes: Vec<u8>,
+    modified: SystemTime,
+) -> io::Result<()> {
     if assets.contains_key(&key) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "duplicate cache key",
         ));
     }
-    let asset = Asset::new(bytes.into());
+    let asset = Asset::with_modified(bytes.into(), modified);
     let digest = asset.tag.to_str().expect("ASCII SHA-256").trim_matches('"');
     let canonical = assets
         .entry(format!("sha256/{digest}"))
@@ -105,16 +170,19 @@ impl Cache {
         paths: &BTreeMap<String, PathBuf>,
         origin: Option<&crate::config::Origin>,
         items: Option<&std::path::Path>,
+        local_mode: bool,
     ) -> io::Result<Self> {
         let mut assets = BTreeMap::new();
         let mut remaining = TOTAL;
         for (key, path) in paths {
-            if !configurable(key) || !path.symlink_metadata()?.is_file() {
+            let meta = path.symlink_metadata()?;
+            if !configurable(key) || !meta.is_file() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "invalid cache entry",
                 ));
             }
+            let modified = meta.modified().unwrap_or_else(|_| SystemTime::now());
             let limit = remaining.min(FILE);
             let mut data = Vec::new();
             File::open(path)?
@@ -127,7 +195,7 @@ impl Cache {
                 ));
             }
             remaining -= data.len();
-            insert(&mut assets, key.clone(), data)?;
+            insert(&mut assets, key.clone(), data, modified)?;
         }
         if let Some(path) = items {
             const MAX_ITEMS: usize = 8 * 1024 * 1024;
@@ -138,6 +206,7 @@ impl Cache {
                     "invalid items.dat or cache budget exceeded",
                 ));
             }
+            let modified = metadata.modified().unwrap_or_else(|_| SystemTime::now());
             let mut data = Vec::new();
             File::open(path)?
                 .take(limit as u64 + 1)
@@ -150,7 +219,7 @@ impl Cache {
             });
             let key = format!("gtps-item-dat/{hash}.dat");
             remaining -= data.len();
-            insert(&mut assets, key, data)?;
+            insert(&mut assets, key, data, modified)?;
         }
         let mut origin_keys = BTreeSet::new();
         if let Some(cfg) = origin {
@@ -168,13 +237,15 @@ impl Cache {
         }
         Ok(Self {
             local: assets,
-            origin: origin.map(crate::origin::Origin::new).transpose()?,
+            origin: origin
+                .map(|o| crate::origin::Origin::new(o, local_mode))
+                .transpose()?,
             origin_keys,
             remaining,
         })
     }
 
-    /// Publish the caller's already verified release atomically at startup.
+    /// Publish the caller's already verified release atomically at startup or reload.
     pub fn add_release(&mut self, files: Vec<(String, Vec<u8>)>) -> io::Result<()> {
         let mut remaining = self.remaining;
         let mut seen = BTreeSet::new();
@@ -195,14 +266,20 @@ impl Cache {
                 io::Error::new(io::ErrorKind::InvalidData, "cache budget exceeded")
             })?;
         }
+        let now = SystemTime::now();
         for (key, bytes) in files {
-            insert(&mut self.local, key, bytes)?;
+            insert(&mut self.local, key, bytes, now)?;
         }
         self.remaining = remaining;
         Ok(())
     }
 
-    pub async fn get(&self, key: &str, headers: &hyper::HeaderMap) -> Response<Full<Bytes>> {
+    pub async fn serve(
+        &self,
+        key: &str,
+        headers: &hyper::HeaderMap,
+        head_only: bool,
+    ) -> Response<Full<Bytes>> {
         let Some(key) = resolve(key) else {
             return reply(StatusCode::NOT_FOUND, Bytes::new());
         };
@@ -216,15 +293,25 @@ impl Cache {
         } else {
             return reply(StatusCode::NOT_FOUND, Bytes::new());
         };
-        let matched = headers
+
+        let has_inm = headers.contains_key(header::IF_NONE_MATCH);
+        let etag_matched = headers
             .get_all(header::IF_NONE_MATCH)
             .iter()
             .filter_map(|h| h.to_str().ok())
             .flat_map(|s| s.split(','))
             .map(str::trim)
             .any(|s| s == "*" || s.strip_prefix("W/").unwrap_or(s) == asset.tag);
+        let ims_matched = !has_inm
+            && headers
+                .get(header::IF_MODIFIED_SINCE)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|s| httpdate::parse_http_date(s).ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .is_some_and(|d| d.as_secs() >= asset.modified_secs);
+
         let size = asset.body.len();
-        let mut response = if matched {
+        let mut response = if etag_matched || ims_matched {
             reply(StatusCode::NOT_MODIFIED, Bytes::new())
         } else {
             let (status, body, content_range) = match requested_range(headers, &asset.tag, size) {
@@ -241,7 +328,8 @@ impl Cache {
                 ),
             };
             let count = body.len();
-            let mut response = reply(status, body);
+            let payload = if head_only { Bytes::new() } else { body };
+            let mut response = reply(status, payload);
             let out = response.headers_mut();
             out.insert(header::CONTENT_LENGTH, header::HeaderValue::from(count));
             if let Some(value) = content_range {
@@ -249,17 +337,19 @@ impl Cache {
             }
             response
         };
-        let immutable =
-            key.starts_with("sha256/") && response.status() != StatusCode::RANGE_NOT_SATISFIABLE;
+
+        let (cache_ctl, cdn_ctl) = cache_policy_for(&key, response.status());
+        let content_type = content_type_for(&key);
         let out = response.headers_mut();
         out.insert(
             header::ACCEPT_RANGES,
             header::HeaderValue::from_static("bytes"),
         );
         out.insert(header::ETAG, asset.tag.clone());
+        out.insert(header::LAST_MODIFIED, asset.last_modified.clone());
         out.insert(
             header::CONTENT_TYPE,
-            header::HeaderValue::from_static("application/octet-stream"),
+            header::HeaderValue::from_static(content_type),
         );
         out.insert(
             header::X_CONTENT_TYPE_OPTIONS,
@@ -267,11 +357,11 @@ impl Cache {
         );
         out.insert(
             header::CACHE_CONTROL,
-            header::HeaderValue::from_static(if immutable {
-                "public, max-age=31536000, immutable"
-            } else {
-                "private, no-cache"
-            }),
+            header::HeaderValue::from_static(cache_ctl),
+        );
+        out.insert(
+            "cdn-cache-control",
+            header::HeaderValue::from_static(cdn_ctl),
         );
         response
     }
@@ -369,15 +459,15 @@ fn catalog_limits_and_conflicts() -> io::Result<()> {
     let empty = BTreeMap::new();
     for size in [5, 8 * 1024 * 1024 + 1] {
         file.set_len(size)?;
-        assert!(Cache::load(&empty, None, Some(&path)).is_err());
+        assert!(Cache::load(&empty, None, Some(&path), true).is_err());
     }
     file.set_len(6)?;
-    let cache = Cache::load(&empty, None, Some(&path))?;
+    let cache = Cache::load(&empty, None, Some(&path), true)?;
     let key = cache.local.keys().next().unwrap().clone();
     let manifest = BTreeMap::from([(key, path.clone())]);
-    assert!(Cache::load(&manifest, None, Some(&path)).is_err());
+    assert!(Cache::load(&manifest, None, Some(&path), true).is_err());
     file.set_len(8 * 1024 * 1024)?;
-    let result = Cache::load(&empty, None, Some(&path));
+    let result = Cache::load(&empty, None, Some(&path), true);
     std::fs::remove_file(&path)?;
     assert!(result.is_ok());
     Ok(())
@@ -385,7 +475,7 @@ fn catalog_limits_and_conflicts() -> io::Result<()> {
 
 #[test]
 fn release_keys_share_bytes_and_reject_conflicts_atomically() -> io::Result<()> {
-    let mut cache = Cache::load(&BTreeMap::new(), None, None)?;
+    let mut cache = Cache::load(&BTreeMap::new(), None, None, true)?;
     let manifest = "registry/manifest.json";
     let data = b"synthetic release";
     cache.add_release(vec![
@@ -430,6 +520,47 @@ fn release_keys_share_bytes_and_reject_conflicts_atomically() -> io::Result<()> 
         assert!(!configurable(reserved));
         assert!(resolve(&format!("gtps-v26-1/{reserved}")).is_none());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn head_last_modified_and_content_types_are_consistent() -> io::Result<()> {
+    let mut cache = Cache::load(&BTreeMap::new(), None, None, true)?;
+    let _ = Asset::new(Bytes::from_static(b"helper"));
+    cache.add_release(vec![
+        ("registry/manifest.json".into(), b"{\"ok\":true}".to_vec()),
+        ("registry/assets/ui.png".into(), b"12345678".to_vec()),
+    ])?;
+
+    let empty = hyper::HeaderMap::new();
+    let head_resp = cache.serve("registry/manifest.json", &empty, true).await;
+    assert_eq!(head_resp.status(), StatusCode::OK);
+    assert_eq!(
+        head_resp.headers()[header::CONTENT_TYPE],
+        "application/json"
+    );
+    assert_eq!(head_resp.headers()[header::CONTENT_LENGTH], "11");
+    assert_eq!(
+        head_resp.headers()[header::CACHE_CONTROL],
+        "public, no-cache, must-revalidate"
+    );
+    use http_body_util::BodyExt;
+    assert!(head_resp
+        .into_body()
+        .collect()
+        .await
+        .unwrap()
+        .to_bytes()
+        .is_empty());
+
+    let png_resp = cache.serve("registry/assets/ui.png", &empty, false).await;
+    assert_eq!(png_resp.headers()[header::CONTENT_TYPE], "image/png");
+    let lm = png_resp.headers()[header::LAST_MODIFIED].clone();
+
+    let mut ims = hyper::HeaderMap::new();
+    ims.insert(header::IF_MODIFIED_SINCE, lm);
+    let not_mod = cache.serve("registry/assets/ui.png", &ims, false).await;
+    assert_eq!(not_mod.status(), StatusCode::NOT_MODIFIED);
     Ok(())
 }
 
