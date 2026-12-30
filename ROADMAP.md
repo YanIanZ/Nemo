@@ -1,5 +1,9 @@
 # Nemo Engineering Roadmap
 
+## Current 0.9.1-beta work
+
+N1 inventory and N2 framework pin have local evidence. N3–N5 cover paired login, logout, security and read-only catalog checks. N6–N8 cover delivery, provider simulations and operational behavior. See the [regression report](docs/migration/REGRESSION_REPORT.md). N9 still needs live provider, client, isolated multi-IP capacity and soak evidence. N10 release readiness also requires a remotely resolvable dependency and independent review. The [storage roadmap](docs/future/COMFORT_1_7_MIGRATION.md) is separate.
+
 Nemo versions represent verified engineering milestones toward `1.0.0`. Tags and external publications are never cut automatically and require explicit owner approval.
 
 ## Official Milestone Ledger
@@ -23,5 +27,5 @@ Nemo versions represent verified engineering milestones toward `1.0.0`. Tags and
 
 1. **No Scope Drift**: Optional provider adapters beyond Cloudflare, ProxyCheck.io v3, and the offline Local IP Intelligence DB (such as AbuseIPDB, IPQualityScore, MaxMind, TOTP MFA, or Passkeys) remain documented extension interfaces until `1.0.0` qualification closes.
 2. **Authoritative Runtime**: All production HTTPS, security, and CDN responsibilities execute in the Rust `nemo` and `nemo-registry` binaries.
-3. **Pinned Comfort Baseline**: Keep `comfort-core` and `comfort-security` locked to `1c00bbb3b4d3ccb99c190322af37a8a7ef8ff612`. Re-run the full regression matrix before adopting any future Comfort commit.
+3. **Pinned Comfort Baseline**: Keep `comfort-core` and `comfort-security` locked to `30e76a976ec46aeb031f3b5ce0efb44585a8f4ff`. Re-run the full regression matrix before adopting any future Comfort commit.
 4. **Honest Qualification Tracking**: Local and hosted CI synthetic verification never substitutes for live Cloudflare edge checks, owner-credentialed ProxyCheck calls, or isolated multi-host soak testing. Track remaining external gates in [BLOCKERS.md](BLOCKERS.md) and [docs/QUALIFICATION_0_9_1.md](docs/QUALIFICATION_0_9_1.md).

@@ -5,7 +5,7 @@ Nemo is an internal infrastructure repository governed by strict reliability, se
 ## Repository Authority & Scope
 
 1. **Exclusive Repository Scope**: Modify files only within Nemo. Sibling repositories (`Kelp`, `Comfort`, `Retro`) and parallel local worktrees are read-only integration references unless separately authorized.
-2. **Pinned Comfort Dependency**: Keep `comfort-core` and `comfort-security` pinned to `1c00bbb3b4d3ccb99c190322af37a8a7ef8ff612` in `Cargo.toml` and `Cargo.lock`. Do not introduce unpublished Comfort crates or unpinned Git branches.
+2. **Pinned Comfort Dependency**: Keep `comfort-core` and `comfort-security` pinned to `30e76a976ec46aeb031f3b5ce0efb44585a8f4ff` in `Cargo.toml` and `Cargo.lock`. Do not introduce unpublished Comfort crates or unpinned Git branches.
 3. **Synthetic Fixtures Only**: Never commit credentials, TLS private keys, Ed25519 signing keys, customer catalogs, packet captures, player databases, or proprietary game assets. Generate ephemeral keys and synthetic payloads inside temporary directories during tests.
 4. **Loopback Default**: Keep `DeploymentMode::Local` (`127.0.0.1` / `::1`) as the default behavior. Never auto-expose development or test services on `0.0.0.0` or `::`.
 
@@ -39,7 +39,7 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --features qa-native-refresh -- -D warnings
 cargo test --locked
 cargo test --locked --features qa-native-refresh
-cargo build --locked --bins --example sync
+cargo build --locked --bins
 cargo build --locked --release --bins
 ```
 

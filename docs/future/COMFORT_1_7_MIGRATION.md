@@ -1,0 +1,3 @@
+# Remaining storage and packaging decisions
+
+Nemo uses Comfort 1.7.0-dev.1 core and security. The historical DEFERRED_COMFORT_1_7 classification covers storage and formats only. Keep current persistence and JSON configuration. Evaluate redb separately with backup, replay, crash recovery and rollback tests before retiring PostgreSQL. No new PostgreSQL dependency is required. Comfort Compact Format, .nmanifest, .ncache, .npack, .nsnap, .nbak, custom items and future Kelp application content packages require separate approval and compatibility tests. Keep authorized client-managed catalog distribution independent.

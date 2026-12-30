@@ -1,5 +1,9 @@
 # Nemo HTTPS Deployment Guide
 
+## Local 0.9.1-beta constraints
+
+Follow [Comfort setup](docs/COMFORT_INTEGRATION.md) before building. Keep default features, use a private UID-owned Unix socket, and match `game` to Kelp's exact destination. Never advertise wildcard binds. Select the documented WireGuard profile for an authenticated private tunnel. Do not expose public services. Default to client-managed content. Explicitly authorized local distribution requires [catalog policy](docs/content/CATALOG_COMPATIBILITY.md). Remove all QA mock variables before deployment. Use [paired acceptance](docs/qa/KELP_INTEGRATION.md) on disposable infrastructure.
+
 Nemo defaults to local loopback networking (`deployment_mode: "local"`). Every deployment must pass `nemo --check-config CONFIG.json` before binding sockets. Do not enable `--features qa-native-refresh` outside isolated loopback QA.
 
 ## Supported Deployment Profiles

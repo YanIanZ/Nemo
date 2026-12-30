@@ -1,12 +1,15 @@
 # Nemo
 
-![Version](https://img.shields.io/badge/version-0.9.0--beta-blue)
-![Status](https://img.shields.io/badge/status-foundation--complete-teal)
-![Verification](https://img.shields.io/badge/local%20%26%20Kelp%20N1--N6-verified-success)
+**0.9.1-beta · Comfort 1.7.0-dev.1 · private qualification**
+
+The pinned Comfort commit currently requires a local checkout. Follow the [dependency setup](docs/COMFORT_INTEGRATION.md) before any build. Only core and security are enabled. Registry publication and custom content stay disabled. Use [catalog metadata](docs/content/CATALOG_COMPATIBILITY.md) for client-managed assets.
+
+[Architecture](docs/architecture/NEMO_ARCHITECTURE.md) · [Kelp contract](docs/architecture/KELP_SERVICE_CONTRACT.md) · [Migration inventory](docs/migration/WURETA_HTTPS_INVENTORY.md) · [Paired QA](docs/qa/KELP_INTEGRATION.md) · [Results](docs/migration/REGRESSION_REPORT.md)
+
 ![External Qualification](https://img.shields.io/badge/live%20edge%20%26%20soak-0.9.1--beta%20pending-amber)
 ![License](https://img.shields.io/badge/license-A2NC--1.0-lightgrey)
 
-Nemo is the dedicated Rust HTTPS discovery, account security, traffic protection, and content delivery service for **Kelp**, built on [Comfort Framework](https://github.com/YanIanZ/Comfort) (`1c00bbb3b4d3ccb99c190322af37a8a7ef8ff612`). Nemo succeeds Wureta HTTPS with a single authoritative Rust runtime (`nemo` + `nemo-registry`), preserving `nemo.py` strictly as a local loopback compatibility reference.
+Nemo is the dedicated Rust HTTPS discovery, account security, traffic protection, and content delivery service for **Kelp**, built on [Comfort Framework](https://github.com/YanIanZ/Comfort) (`30e76a976ec46aeb031f3b5ce0efb44585a8f4ff`). Nemo succeeds Wureta HTTPS with a single authoritative Rust runtime (`nemo`, custom registry disabled), preserving `nemo.py` strictly as a local loopback compatibility reference.
 
 Nemo is licensed under [A2NC 1.0](LICENSE).
 
@@ -37,7 +40,7 @@ flowchart LR
 Build with locked dependencies against the pinned Comfort revision:
 
 ```sh
-cargo build --locked --bins --example sync
+cargo build --locked --bins
 ```
 
 Create a minimal loopback configuration `qa.json` (using disposable `0600` TLS keys and synthetic account directory):
@@ -74,12 +77,12 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo clippy --locked --all-targets --features qa-native-refresh -- -D warnings
 cargo test --locked
 cargo test --locked --features qa-native-refresh
-cargo build --locked --bins --example sync
+cargo build --locked --bins
 
 D="$CARGO_TARGET_DIR/debug"
 bash tests/https.sh "$D/nemo"
 python3 -B tests/native_control.py "$D/nemo"
-python3 -B tests/delivery.py "$D"
+# Signed registry tests require separate authorization and custom-items.
 for t in range stream pulse origin_qa acceleration; do
   python3 -B "tests/$t.py" "$D/nemo"
 done

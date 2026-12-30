@@ -1,5 +1,17 @@
 # Nemo Configuration Reference (`CONFIG.json`)
 
+## Current compatible additions
+
+```json
+{
+  "limits": {"max_control_requests": 1},
+  "sessions": {"session_ttl_secs": 900, "logout_ttl_secs": 86400},
+  "catalog": {"distribution": "client_managed", "require_compatible_for_ready": false}
+}
+```
+
+Merge this fragment with a valid listener and TLS configuration. `limits.max_control_requests` accepts 1–16. Excess concurrent operations receive 503. Four workers were used for isolated multi-user QA. Preserve the deployment default unless the Kelp control service has matching capacity. A change to the limit requires restart.
+
 Nemo loads a single UTF-8 JSON configuration file bounded to `16 KiB` with `#[serde(deny_unknown_fields)]`—unknown keys fail preflight (`nemo --check-config CONFIG.json`) immediately rather than being silently ignored.
 
 ## Top-Level Fields
@@ -23,7 +35,7 @@ Nemo loads a single UTF-8 JSON configuration file bounded to `16 KiB` with `#[se
 | `limits` | `RuntimeLimits` | see below | Connection, download, timeout, header/body, and cooldown bounds |
 | `turnstile` | `TurnstileConfig` | disabled | Optional server-side Cloudflare Turnstile settings (`docs/CLOUDFLARE.md`) |
 | `security` | `SecurityProvidersConfig` | default | `policy` (`RiskPolicy`), `local_ip_db` path, and optional `proxycheck` (`docs/PROXYCHECK.md`) |
-| `items_dat` | `path` | `null` | Authorized native `items.dat` (`6 B..=8 MiB`); auto-publishes `/cache/gtps-item-dat/<hash>.dat` & `/cache/gtps-v26-<hash>/[game/]items.dat` |
+| `items_dat` | path | null | Optional metadata-only local file. [Explicit distribution rules](content/CATALOG_COMPATIBILITY.md) apply. |
 | `cache` | `map<key, path>` | `{}` | Preloaded memory assets (`<= 4 MiB` each; shares `16 MiB` aggregate RAM budget with `items_dat` and `registry`); auto-loads `.br`/`.gz` sidecars |
 | `large_assets` | `map<key, path>` | `{}` | Up to `64` disk-streamed assets (`1 B..=64 MiB` each, 16 KiB chunks, SHA-256 ETag verified without RAM preload) |
 | `registry` | `{root, public_key, release}` | `null` | Verified Ed25519-signed Format 1 custom item replica (`ITEM_REGISTRY.md`) |

@@ -1,5 +1,9 @@
 # `0.9.1-beta` Comprehensive Qualification Checklist & Soak Plan
 
+## Comfort 1.7 local qualification
+
+[Build prerequisites](COMFORT_INTEGRATION.md) and [QA commands](qa/KELP_INTEGRATION.md) cover the current default feature set. Keep custom publication disabled. GitHub runs formatting, locked and frozen builds, authentication and delivery tests and a separate A–Z job. The historical signed registry suite is gated by a manual workflow input. Hosted runs require upstream availability of the exact dependency revision.
+
 This document consolidates the `0.9.1-beta` qualification package leading to `1.0.0`, separating **locally & CI verified items** from **isolated QA soak & owner-credential external gates**.
 
 ## 1. Automated Preflight Qualification (`tools/qualify_0_9_1.py`)

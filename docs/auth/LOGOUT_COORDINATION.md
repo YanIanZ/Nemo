@@ -1,0 +1,5 @@
+# Logout coordination
+
+POST `/player/logout` with same-origin CSRF proof and the corresponding login proof. Secure, HttpOnly, SameSite=Strict host-only cookies use Path=/ as required by the __Host- prefix. A random 86400-second handle resolves to a generation-specific target held in process memory. It cannot authenticate or refresh. Op 5 replies 1 and 0 are terminal. An empty response, malformed ACK, deadline or outage preserves the target for retry. Cookie removals use the matching suffix and Max-Age=0. A later login has a different suffix.
+
+The handle map is volatile and bounded at 8,192 records. Monitor `active_logout_handles` and `logout_capacity_evictions`. Expired records are removed first, then the oldest entry at capacity. A Nemo restart or capacity eviction can remove the mapping before its time limit. An expired normal session with a lost mapping requires operator assistance or fresh authentication. A Kelp restart can render prior credentials stale. No durable logout queue is introduced.

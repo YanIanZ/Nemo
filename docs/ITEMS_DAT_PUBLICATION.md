@@ -18,7 +18,7 @@ Before publishing an `items.dat` file:
 
 ## 2. Published URL Paths
 
-Configuring `"items_dat": "/srv/nemo/catalogs/current/items.dat"` automatically publishes four synchronized endpoints sharing a single immutable memory buffer:
+Only explicit authorized distribution publishes catalog endpoints.
 
 - `/cache/gtps-item-dat/<CHECKSUM>.dat` (`private, no-cache`, strong SHA-256 `ETag`)
 - `/cache/gtps-v26-<CHECKSUM>/items.dat` (`private, no-cache`, compatibility alias)
@@ -35,6 +35,7 @@ Never overwrite `items.dat` in place with a non-atomic partial write.
 2. **Coordinate with Kelp**: Stage the matching `items.dat` on Kelp first so Kelp advertises `<CHECKSUM>` only after Nemo has the artifact ready (or retain both the previous and new `items.dat` keys via `cache` during rolling transitions so in-flight clients downloading the previous `<CHECKSUM>` never hit `404`!).
    ```json
    {
+     "catalog": {"distribution":"authorized_local","expected_version":28},
      "items_dat": "/srv/nemo/catalogs/v28/items.dat",
      "cache": {
        "gtps-item-dat/OLD_CHECKSUM.dat": "/srv/nemo/catalogs/v27/items.dat"

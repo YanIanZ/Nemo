@@ -1,5 +1,9 @@
 # Remaining Qualification & Release Blockers (`0.9.1-beta` -> `1.0.0`)
 
+## Local 0.9.1-beta worktree
+
+Comfort 1.7.0-dev.1 commit `30e76a976ec46aeb031f3b5ce0efb44585a8f4ff` needs upstream availability for hosted CI. No publication, public deployment or release is part of this qualification. See [handoff](docs/ENGINEERING_HANDOFF.md) for current results and outstanding external checks.
+
 All `0.1.0-dev` through `0.9.0-beta` engineering milestones are implemented and locally verified (with `0.1.0-dev` Kelp 0.9 logout N1–N6 also verified on hosted Ubuntu GitHub Actions CI in `YanIanZ/Nemo#1`).
 
 Per Section 13 and Section 15 of the official roadmap, the following owner-gated or external-infrastructure qualification items remain open before cutting `1.0.0`:

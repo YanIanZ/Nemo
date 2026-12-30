@@ -4,7 +4,7 @@ Nemo is a single-binary asynchronous Rust HTTPS edge and origin service (`src/ma
 
 ## Ownership Boundary
 
-| Domain | Nemo Owns | Kelp Owns | Comfort (`1c00bbb`) Supplies |
+| Domain | Nemo Owns | Kelp Owns | Comfort (`30e76a9`) Supplies |
 |---|---|---|---|
 | Transport & TLS | Hyper HTTP/1.1 & HTTP/2 routing, ALPN, `SIGHUP` staged cert swap, connection & stream lifetimes | Authoritative UDP/ENet game listener and world simulation | `TlsCertManager`, `build_mtls_server_config`, PEM validation, expiry inspection |
 | Authentication & Sessions | HTTPS login dashboard, CSRF `__Host-nemo_form`, generation-isolated browser session & 24h logout cookies, pre-IPC abuse & risk gates | Account identifiers, Argon2id password verification, account database, single-use game tickets, rotating refresh & logout revocation (`ff 01` ops 1/3/4/5/6) | Constant-time primitives and typed error mappings |

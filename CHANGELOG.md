@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.1-beta local gateway work
+
+- Pin Comfort 1.7.0-dev.1 core and security. Preserve existing storage.
+- Separate gateway, account, session and delivery modules. Bound simultaneous control requests and preserve the default single worker.
+- Handle private Kelp op 7 refusal codes, browser-specific generic 401 forms and retryable logout. Check remembered login across Kelp menu updates.
+- Default local catalog paths to metadata-only. Stage catalog, cache and TLS reloads. Restrict plaintext provider test doubles to private QA.
+- Add the A–Z paired suite, real unused ticket expiry and CI inventory consistency checks.
+
 All notable engineering milestones for Nemo are documented in this file. Versions through `0.9.0-beta` represent internal engineering milestones rather than public releases.
 
 ## [0.9.0-beta] — 2026-12-30 — Foundation Completion & Integration Freeze
