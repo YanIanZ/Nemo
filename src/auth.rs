@@ -631,17 +631,21 @@ impl Gateway {
     }
 
     #[cfg(unix)]
+    fn current_euid() -> u32 {
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        // SAFETY: POSIX geteuid() takes no arguments, touches no memory, and is always thread-safe and infallible.
+        unsafe { geteuid() }
+    }
+
+    #[cfg(unix)]
     pub fn socket_ready(&self) -> bool {
         use std::os::unix::fs::{FileTypeExt, MetadataExt};
-        let Ok((probe, _)) = UnixStream::pair() else {
-            return false;
-        };
-        let Ok(cred) = probe.peer_cred() else {
-            return false;
-        };
+        let uid = Self::current_euid();
         self.socket
             .symlink_metadata()
-            .is_ok_and(|meta| meta.file_type().is_socket() && meta.uid() == cred.uid())
+            .is_ok_and(|meta| meta.file_type().is_socket() && meta.uid() == uid)
     }
 
     #[cfg(not(unix))]
@@ -663,7 +667,7 @@ impl Gateway {
                 "untrusted control endpoint",
             )
         };
-        let uid = UnixStream::pair()?.0.peer_cred()?.uid();
+        let uid = Self::current_euid();
         let endpoint = self.socket.symlink_metadata()?;
         if !endpoint.file_type().is_socket()
             || endpoint.uid() != uid

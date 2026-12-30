@@ -365,6 +365,15 @@ fn update(
         .write(true)
         .open(root.join(".lock"))?;
     lock.try_lock()?;
+    // Clean up any orphaned temporary staging files left by an interrupted prior publication.
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str() {
+            if name.starts_with(".stage-") || name.starts_with(".next-") {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
     let path = root.join("state.json");
     let mut state: State = if path.try_exists()? {
         let s: State = serde_json::from_slice(&read(&path, M)?)?;

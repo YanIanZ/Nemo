@@ -32,6 +32,7 @@ jobs:
       - run: python3 -B tests/pulse.py target/debug/nemo
       - run: python3 -B tests/origin_qa.py target/debug/nemo
       - run: python3 -B tests/acceleration.py target/debug/nemo
+      - run: python3 -B tests/reliability.py target/debug
       - run: cargo clippy --locked --all-targets --features qa-native-refresh -- -D warnings
       - run: cargo test --locked --features qa-native-refresh
       - run: cargo build --frozen --features qa-native-refresh --bin nemo
