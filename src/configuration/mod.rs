@@ -245,6 +245,7 @@ fn default_true() -> bool {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    pub google_client_id: Option<String>,
     #[serde(default)]
     pub deployment_mode: DeploymentMode,
     #[serde(default)]

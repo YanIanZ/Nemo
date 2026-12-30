@@ -161,7 +161,9 @@ pub fn is_auth_post(request: &Request<Incoming>) -> bool {
     request.method() == Method::POST
         && matches!(
             request.uri().path(),
-            "/player/growid/login/validate"
+            "/player/sso/google"
+                | "/player/sso/logout"
+                | "/player/growid/login/validate"
                 | "/player/growid/validate/checktoken"
                 | "/player/logout"
                 | "/player/login/dashboard"
@@ -236,7 +238,8 @@ impl Edge {
             let started = Instant::now();
             let edge = edge.clone();
             let last = count.fetch_add(1, Ordering::Relaxed) >= max_req;
-            let budget = if is_auth_post(&request) {
+            let budget = if is_auth_post(&request) || request.uri().path() == "/player/sso/callback"
+            {
                 auth_budget(request_timeout)
             } else {
                 request_timeout
@@ -511,6 +514,11 @@ impl Edge {
         let method = request.method().clone();
         let path = request.uri().path().to_owned();
         let query = request.uri().query().unwrap_or("").to_owned();
+        let sso_cookie = if path.starts_with("/player/sso") || path == "/player/account" {
+            authentication::google::read_cookie(request.headers(), path == "/player/sso/callback")
+        } else {
+            None
+        };
         let wants_html = request
             .headers()
             .get(header::ACCEPT)
@@ -567,7 +575,9 @@ impl Edge {
         if maint.block_auth
             && matches!(
                 path.as_str(),
-                "/player/login/dashboard"
+                "/player/sso/google"
+                    | "/player/sso/callback"
+                    | "/player/login/dashboard"
                     | "/player/growid/login/validate"
                     | "/player/growid/checktoken"
                     | "/player/growid/validate/checktoken"
@@ -602,6 +612,34 @@ impl Edge {
             return Ok(resp);
         }
 
+        if path == "/player/sso" || path.starts_with("/player/sso/") {
+            let Some(g) = gateway.as_ref() else {
+                return Ok(html(StatusCode::NOT_FOUND, ""));
+            };
+            let Some(google) = g.google.as_ref() else {
+                return Ok(html(StatusCode::NOT_FOUND, ""));
+            };
+            let cookie = sso_cookie.as_deref();
+            return Ok(match (&method, path.as_str()) {
+                (&Method::GET, "/player/sso") => google.portal(cookie, query == "failed"),
+                (&Method::GET, "/player/sso/callback") => {
+                    google.callback(&g.authority, &query, cookie).await
+                }
+                (&Method::POST, "/player/sso/logout") if has_origin && content_type_ok => {
+                    google.logout(cookie)
+                }
+                (&Method::POST, "/player/sso/google")
+                    if has_origin
+                        && content_type_ok
+                        && form_cookie
+                            .as_ref()
+                            .is_some_and(|t| body.as_ref() == format!("_token={t}").as_bytes()) =>
+                {
+                    google.start(&g.authority)
+                }
+                _ => html(StatusCode::FORBIDDEN, "Sign-in request rejected."),
+            });
+        }
         let valid_form =
             (native_start || native_refresh) && (no_type || content_type_ok) && refresh_form(&body);
         let pending = |begin| {
@@ -700,6 +738,9 @@ impl Edge {
                         saved.is_some(),
                         logout_handle.is_some(),
                         g.socket_ready(),
+                        g.google
+                            .as_ref()
+                            .and_then(|s| s.email(sso_cookie.as_deref())),
                         &token,
                     )
                 }

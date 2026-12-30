@@ -32,6 +32,8 @@ name = "registry"
 required-features = ["custom-items"]
 
 [dependencies]
+base64 = "0.22"
+jsonwebtoken = { version = "9.3", default-features = false }
 comfort-core = { git = "https://github.com/YanIanZ/Comfort.git", rev = "30e76a976ec46aeb031f3b5ce0efb44585a8f4ff" }
 comfort-security = { git = "https://github.com/YanIanZ/Comfort.git", rev = "30e76a976ec46aeb031f3b5ce0efb44585a8f4ff" }
 http-body-util = "0.1"

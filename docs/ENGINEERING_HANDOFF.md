@@ -15,3 +15,7 @@ Comfort 1.7.0-dev.1 (30e76a976ec46aeb031f3b5ce0efb44585a8f4ff) is currently loca
 - The authorized local Comfort branch advanced to 7a69427 during qualification. Keep the tested 30e76a9 pin. The checkout needs the commit object, not a reset of its working tree.
 - [Build setup](COMFORT_INTEGRATION.md), [paired acceptance](qa/KELP_INTEGRATION.md), [benchmark limitations](performance/BENCHMARKS.md). The clean archived source built frozen and passed 57 default Rust tests and 10 Python tests.
 - Resolve upstream availability with the Comfort owner before hosted CI. Next perform isolated multi-IP Linux qualification and authorized live risk-provider tests. Keep private repositories and credentials out of CI artifacts.
+
+## Login UI and Google SSO
+
+The dashboard includes a responsive reef illustration and opt-in Google portal sign-in. See [configuration and Kelp handoff](auth/GOOGLE_SSO.md). The Google provider has not been exercised live. The Kelp 11b3ed0 loopback fixture verifies legacy login compatibility. Kelp-next 387c0d3 has no federated ticket exchange. Earlier A–Z and benchmark evidence belongs to the preceding gateway commit.

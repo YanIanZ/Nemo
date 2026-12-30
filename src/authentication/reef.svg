@@ -1,0 +1,19 @@
+<svg viewBox="0 0 460 164" preserveAspectRatio="xMaxYMid slice" aria-hidden="true" focusable="false">
+ <defs>
+  <linearGradient id="deep" x2="1" y2=".4"><stop stop-color="#08233e"/><stop offset=".55" stop-color="#0a3851"/><stop offset="1" stop-color="#127781"/></linearGradient>
+  <linearGradient id="light" x2="0" y2="1"><stop stop-color="#77fada" stop-opacity=".24"/><stop offset="1" stop-color="#77fada" stop-opacity="0"/></linearGradient>
+  <path id="leaf" d="M0 0C-31-28 9-45-6-78C22-43-15-27 0 0Z"/>
+  <path id="fish" d="M0 0Q12-10 23 0Q12 10 0 0M21 0L30-6V6Z"/>
+ </defs>
+ <path fill="url(#deep)" d="M0 0H460V164H0Z"/>
+ <path fill="url(#light)" d="M305 0H342L266 148H201ZM358 0H371L314 143H275ZM410 0H460L415 154H337Z"/>
+ <path fill="#72d6bf" opacity=".38" d="M235 0Q275 15 316 7T393 6T460 8V0Z"/>
+ <g fill="#87ede0" opacity=".75"><use href="#fish" transform="translate(375 54) scale(.65)"/><use href="#fish" transform="translate(350 38) scale(.4)"/><use href="#fish" transform="translate(405 34) scale(.43)"/></g>
+ <g fill="#176964"><use href="#leaf" transform="translate(347 170) rotate(-20) scale(.9)"/><use href="#leaf" transform="translate(391 168) rotate(4) scale(1.2)"/></g>
+ <g fill="#21b797"><use href="#leaf" transform="translate(431 171) rotate(-8) scale(1.35)"/><use href="#leaf" transform="translate(417 180) rotate(-30) scale(.95)"/></g>
+ <g fill="#06334a"><use href="#leaf" transform="translate(452 173) rotate(6) scale(1.5)"/><use href="#leaf" transform="translate(447 172) rotate(-22)"/><use href="#leaf" transform="translate(351 177) rotate(19) scale(.85)"/></g>
+ <path d="M0 152Q112 143 205 157T380 144Q408 133 460 140V164H0Z" fill="#0c2034"/>
+ <g class="shoal"><g fill="#ffd479" transform="translate(313 82)"><use href="#fish" transform="scale(1.22)"/><circle cx="7" r="1.4" fill="#092c40"/></g>
+ <g fill="none" stroke="#aae8e3" opacity=".72"><circle cx="307" cy="73" r="2"/><circle cx="303" cy="62" r="3.6"/><circle cx="312" cy="50" r="1.5"/></g>
+ </g>
+</svg>

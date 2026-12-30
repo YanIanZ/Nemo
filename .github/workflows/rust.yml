@@ -31,6 +31,7 @@ jobs:
       - run: cargo build --locked --bins
       - run: cargo build --frozen --bins
       - run: bash tests/https.sh target/debug/nemo
+      - run: python3 -B tests/google_sso.py target/debug/nemo
       - run: python3 -B tests/native_control.py target/debug/nemo
       - run: python3 -B tests/range.py target/debug/nemo
       - run: python3 -B tests/stream.py target/debug/nemo

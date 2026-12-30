@@ -38,6 +38,7 @@ pub enum RouteClass {
 impl RouteClass {
     pub fn classify(method: &Method, path: &str) -> Self {
         match (method, path) {
+            (_, p) if p == "/player/sso" || p.starts_with("/player/sso/") => Self::Login,
             (&Method::GET | &Method::HEAD, "/healthz" | "/readyz") => Self::Health,
             (&Method::GET | &Method::HEAD, "/" | "/index.html" | "/api/status") => Self::Status,
             (&Method::POST, "/growtopia/server_data.php")

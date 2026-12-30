@@ -1,5 +1,6 @@
 //! Authentication orchestration, CSRF/Origin enforcement, account switching, recovery
 //! and Kelp Control v1 gateway integration.
+pub mod google;
 pub mod ui;
 
 use crate::{
@@ -148,6 +149,7 @@ fn random_token(len: usize) -> String {
 }
 
 pub struct Gateway {
+    pub google: Option<google::Google>,
     pub sessions: SessionStore,
     pub attempts: Attempts,
     pub kelp: KelpClient,
@@ -156,7 +158,7 @@ pub struct Gateway {
     pub turnstile: Arc<TurnstileVerifier>,
     pub telemetry: Arc<RuntimeTelemetry>,
     devices: device::Guard,
-    authority: String,
+    pub(crate) authority: String,
     recovery_notice: Option<String>,
     redirects: Mutex<HashMap<[u8; 32], Instant>>,
 }
@@ -181,6 +183,7 @@ impl Gateway {
     ) -> Self {
         let tickets = Arc::new(TicketTracker::default());
         Self {
+            google: None,
             sessions: SessionStore::new(policy),
             attempts: Attempts::new(),
             kelp: KelpClient::new(socket, tickets.clone(), control_limit),
@@ -227,6 +230,9 @@ impl Gateway {
     }
 
     pub fn sweep_expired(&self) {
+        if let Some(google) = &self.google {
+            google.sweep_expired();
+        }
         self.sessions.sweep_expired();
         self.tickets.sweep_expired();
         self.attempts.sweep_expired();
@@ -303,12 +309,21 @@ impl Gateway {
         };
         let page = ui::render_dashboard_html(&ui::DashboardView {
             saved,
+            google: self.google.is_some(),
             form_token: &token,
             nonce: &nonce,
             turnstile_script: &ts_script,
             turnstile_widget: &ts_widget,
             notice,
         });
+        let csp = if self.google.is_some() {
+            csp.replace(
+                "form-action 'self';",
+                "form-action 'self' https://accounts.google.com;",
+            )
+        } else {
+            csp
+        };
         let mut response = html(StatusCode::OK, page);
         response
             .headers_mut()

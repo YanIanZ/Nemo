@@ -114,6 +114,10 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         &cfg.turnstile,
         cfg.login_host.clone(),
     )?);
+    let google = crate::authentication::google::Google::new(
+        cfg.google_client_id.as_deref(),
+        cfg.control_socket.is_some(),
+    )?;
     let gate = Arc::new(Admission::new(
         cfg.deployment_mode,
         &cfg.login_budget,
@@ -176,7 +180,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .control_socket
         .clone()
         .map(|socket| {
-            Gateway::new(
+            let mut gateway = Gateway::new(
                 socket,
                 authority,
                 &cfg.sessions,
@@ -184,7 +188,9 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 intel.clone(),
                 turnstile.clone(),
                 telemetry.clone(),
-            )
+            );
+            gateway.google = google;
+            gateway
         })
         .map(Arc::new);
     let trace_budget = Arc::new(AtomicUsize::new(if cfg.trace_auth { 100 } else { 0 }));

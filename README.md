@@ -1,5 +1,7 @@
 # Nemo
 
+[Google OpenID Connect setup](docs/auth/GOOGLE_SSO.md) · Optional portal login. Kelp gameplay credentials stay separate.
+
 **0.9.1-beta · Comfort 1.7.0-dev.1 · private qualification**
 
 The pinned Comfort commit currently requires a local checkout. Follow the [dependency setup](docs/COMFORT_INTEGRATION.md) before any build. Only core and security are enabled. Registry publication and custom content stay disabled. Use [catalog metadata](docs/content/CATALOG_COMPATIBILITY.md) for client-managed assets.

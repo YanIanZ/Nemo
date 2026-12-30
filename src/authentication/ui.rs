@@ -263,6 +263,45 @@ pub const DARK_OCEAN_CSS: &str = r#"
     background: var(--primary);
   }
   @keyframes turn { to { transform: rotate(1turn); } }
+  body {
+    background: radial-gradient(ellipse at 50% 0%, #103d50 0, #071c30 52%, #040e1b);
+    min-height:100svh; grid-template-columns:minmax(0,1fr);
+  }
+  main {
+    --inset:clamp(18px,5vw,32px);
+    width:min(100%,460px); padding:var(--inset); border-radius:22px;
+    background:#0c2034; border-color:#264660; box-shadow:0 28px 80px #01081380;
+  }
+  .ocean {
+    position:relative; isolation:isolate; overflow:hidden; min-height:152px;
+    margin:calc(-1 * var(--inset)) calc(-1 * var(--inset)) 22px;
+    border-radius:21px 21px 0 0; padding:var(--inset); align-items:center;
+  }
+  .ocean svg {position:absolute; width:100%; height:100%; inset:0; z-index:-1}
+  .eyebrow {font-size:11px; font-weight:750; letter-spacing:.16em; color:#81f4d6}
+  .brand h1 {margin:8px 0 6px; letter-spacing:-.045em; font-size:clamp(29px,7vw,38px)}
+  .brand .lead {font-size:14px; color:#d5edf6}
+  .field input {background:#07192b; border-color:#34536b; min-height:48px; border-radius:11px}
+  .field input:focus-visible {border-color:#81f4d6; outline:2px solid #35d6a055;outline-offset:2px}
+  .actions button {border-radius:11px;min-height:48px}
+  .actions .btn-primary {flex-grow:2; box-shadow:inset 0 1px #8ff9d3}
+  .or {display:flex;align-items:center;gap:14px;color:var(--muted);font-size:13px;margin:14px 0}
+  .or:before,.or:after {content:"";height:1px;background:#294458;flex:1}
+  .google button {background:#f7fbff;color:#0b1728; border-color:transparent}
+  .google button:hover {background:#dce9f6}
+  .google small{text-align:center}
+  form[hidden], .waiting[hidden] {display:none}
+  @media(max-width:365px) {
+    .shoal {transform:translateX(52px)}
+    .brand .lead {font-size:13px}
+    .brand h1 {font-size:27px}
+    .nav-links {justify-content:center}
+  }
+  @media(max-height:540px) {
+    .ocean {min-height:90px;padding-block:12px;margin-bottom:12px}
+    .brand .lead {display:none}
+    .brand h1 {font-size:26px}
+  }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
       animation-duration: 0.01ms !important;
@@ -273,7 +312,7 @@ pub const DARK_OCEAN_CSS: &str = r#"
   }
   @media (max-height: 440px) {
     body { place-items: start center; padding: 12px; }
-    main { padding: 16px; }
+    main { --inset:16px; }
     .waterline { margin: 10px 0 12px; }
     form { gap: 10px; }
   }
@@ -306,6 +345,7 @@ pub fn escape_html(input: &str) -> String {
 }
 
 pub struct DashboardView<'a> {
+    pub google: bool,
     pub saved: bool,
     pub form_token: &'a str,
     pub nonce: &'a str,
@@ -336,6 +376,14 @@ pub fn render_dashboard_html(view: &DashboardView<'_>) -> String {
 
     // One emerald primary button per dialog: "Use saved login" when a session exists,
     // otherwise "Log in" on the credential form.
+    let google = if view.google {
+        format!(
+            r#"<div class="or">or</div><form class="google" method="post" action="/player/sso/google"><input type="hidden" name="_token" value="{}"><button type="submit">Sign in with Google</button><small>For the Nemo portal. Game access requires a Kelp account.</small></form>"#,
+            view.form_token
+        )
+    } else {
+        String::new()
+    };
     let (saved_form, log_btn_class) = if view.saved {
         (
             format!(
@@ -363,14 +411,12 @@ pub fn render_dashboard_html(view: &DashboardView<'_>) -> String {
 </head>
 <body>
 <main aria-labelledby="heading">
-  <header>
-    <div class="title-row">
-      <h1 id="heading">Nemo</h1>
-      <span class="realm-tag">Kelp Gateway</span>
-    </div>
-    <p class="lead">Sign in with your independent Kelp account.</p>
+  <header class="ocean">
+    {scene}
+    <div class="brand"><span class="eyebrow">NEMO &nbsp; / &nbsp; KELP</span>
+    <h1 id="heading">Dive back in</h1>
+    <p class="lead">Sign in with your Kelp account.</p></div>
   </header>
-  {waterline}
   {notice}
   {saved_form}
   <form method="post" action="/player/growid/login/validate">
@@ -381,14 +427,14 @@ pub fn render_dashboard_html(view: &DashboardView<'_>) -> String {
              autocomplete="username" autocapitalize="none" spellcheck="false"
              pattern="[A-Za-z0-9]{{3,20}}" placeholder="PlayerName"
              aria-describedby="account-hint">
-      <small id="account-hint">3–20 letters or numbers. Registration keeps your exact capitalization.</small>
+      <small id="account-hint">3–20 letters or numbers.</small>
     </div>
     <div class="field">
       <label for="password">Password</label>
       <input id="password" name="password" type="password" required
              minlength="12" maxlength="128" autocomplete="current-password"
              aria-describedby="password-hint">
-      <small id="password-hint">At least 12 characters. Never enter credentials from unrelated services.</small>
+      <small id="password-hint">12+ characters. Use your Kelp password only.</small>
     </div>
     {ts_widget}
     <div class="actions">
@@ -396,6 +442,7 @@ pub fn render_dashboard_html(view: &DashboardView<'_>) -> String {
       <button type="submit" name="type" value="reg">Create account</button>
     </div>
   </form>
+  {google}
   <div class="waiting" role="status" aria-live="polite" hidden>
     <div class="spinner" aria-hidden="true">
       <span style="--i:0"></span><span style="--i:1"></span>
@@ -406,7 +453,7 @@ pub fn render_dashboard_html(view: &DashboardView<'_>) -> String {
     <p></p>
   </div>
   <nav class="nav-links" aria-label="Account tools">
-    <a href="/player/account">Session &amp; switch account</a>
+    <a href="/player/account">Manage session</a>
     <a href="/player/recover">Account recovery</a>
   </nav>
 </main>
@@ -441,7 +488,7 @@ pub fn render_dashboard_html(view: &DashboardView<'_>) -> String {
 </html>"#,
         ts_script = view.turnstile_script,
         css = DARK_OCEAN_CSS,
-        waterline = WATERLINE_SVG,
+        scene = include_str!("reef.svg"),
         notice = notice_html,
         saved_form = saved_form,
         token = view.form_token,
@@ -455,6 +502,7 @@ pub fn render_account_page(
     has_saved_session: bool,
     has_logout_handle: bool,
     kelp_ready: bool,
+    google_email: Option<String>,
     form_token: &str,
 ) -> Response<Full<Bytes>> {
     let (session_label, session_tone) = if has_saved_session {
@@ -469,6 +517,7 @@ pub fn render_account_page(
     } else {
         ("Unavailable", "tone-danger")
     };
+    let sso=google_email.map_or_else(String::new,|email|format!(r#"<div class="meta-row"><dt>Nemo SSO</dt><dd style="overflow-wrap:anywhere"><a style="color:var(--info)" href="/player/sso">{}</a></dd></div>"#,escape_html(&email)));
     let switch_controls = if has_saved_session || has_logout_handle {
         format!(
             r#"<form method="post" action="/player/account/switch">
@@ -505,6 +554,7 @@ pub fn render_account_page(
   </header>
   {waterline}
   <dl class="meta-list">
+    {sso}
     <div class="meta-row">
       <dt>Browser login</dt>
       <dd class="{session_tone}">{session_label}</dd>
@@ -864,6 +914,7 @@ mod tests {
     #[test]
     fn dark_ocean_dashboard_preserves_webview_selector_and_saved_login_contracts() {
         let unsigned = render_dashboard_html(&DashboardView {
+            google: false,
             saved: false,
             form_token: "T".repeat(48).as_str(),
             nonce: "N".repeat(32).as_str(),
@@ -881,6 +932,7 @@ mod tests {
         assert!(unsigned.contains(r#"value="reg""#) && unsigned.contains(r#"value="log""#));
 
         let saved = render_dashboard_html(&DashboardView {
+            google: false,
             saved: true,
             form_token: "T".repeat(48).as_str(),
             nonce: "N".repeat(32).as_str(),
