@@ -1,0 +1,12 @@
+[book]
+title = "Nemo Engineering & Operations Handbook"
+authors = ["YanIanZ"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[output.html]
+git-repository-url = "https://github.com/YanIanZ/Nemo"

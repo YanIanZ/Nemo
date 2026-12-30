@@ -1,0 +1,354 @@
+{
+  "version": "0.8.0-alpha",
+  "binary_sha256": "d80e7177bcf07dbf4a3e88721e6021139d9203c4cec2c46ad2477749c1622652",
+  "binary_size_bytes": 4932560,
+  "resources": {
+    "idle_rss_mib": 5.81,
+    "post_workload_rss_mib": 8.97,
+    "idle_open_fds": 13,
+    "post_workload_open_fds": 13,
+    "total_children_cpu_secs": 1.7962,
+    "external_api_calls": 0,
+    "timeout_rate": 0.0
+  },
+  "workloads": {
+    "tls_handshake": {
+      "samples": 60,
+      "mean_ms": 2.155,
+      "p50_ms": 2.072,
+      "p95_ms": 2.452,
+      "p99_ms": 3.854,
+      "max_ms": 3.854
+    },
+    "https_discovery": {
+      "samples": 1000,
+      "mean_ms": 0.202,
+      "p50_ms": 0.182,
+      "p95_ms": 0.324,
+      "p99_ms": 0.64,
+      "max_ms": 4.326,
+      "p99_9_ms": 1.349,
+      "rps": 4930.37,
+      "throughput_mib_s": 0.39
+    },
+    "asset_metadata": {
+      "samples": 100,
+      "mean_ms": 0.209,
+      "p50_ms": 0.189,
+      "p95_ms": 0.32,
+      "p99_ms": 0.435,
+      "max_ms": 0.553,
+      "rps": 3273.27
+    },
+    "small_resource_delivery": {
+      "samples": 100,
+      "mean_ms": 0.148,
+      "p50_ms": 0.119,
+      "p95_ms": 0.242,
+      "p99_ms": 0.303,
+      "max_ms": 0.425,
+      "rps": 4802.65,
+      "throughput_mib_s": 18.76,
+      "ttfb_p95_ms": 0.235,
+      "cache_hit_ratio": 1.0
+    },
+    "items_dat_download": {
+      "samples": 40,
+      "mean_ms": 0.522,
+      "p50_ms": 0.487,
+      "p95_ms": 0.804,
+      "p99_ms": 1.046,
+      "max_ms": 1.046,
+      "rps": 1306.97,
+      "throughput_mib_s": 326.74,
+      "ttfb_p95_ms": 0.406
+    },
+    "large_resource_delivery": {
+      "samples": 12,
+      "mean_ms": 13.618,
+      "p50_ms": 13.164,
+      "p95_ms": 20.895,
+      "p99_ms": 20.895,
+      "max_ms": 20.895,
+      "rps": 71.62,
+      "throughput_mib_s": 573.0,
+      "ttfb_p95_ms": 0.349,
+      "rss_during_stream_mib": 7.16
+    },
+    "uncached_origin_content": {
+      "samples": 3,
+      "mean_ms": 0.756,
+      "p50_ms": 0.709,
+      "p95_ms": 0.92,
+      "p99_ms": 0.92,
+      "max_ms": 0.92
+    },
+    "cached_origin_content": {
+      "samples": 50,
+      "mean_ms": 0.306,
+      "p50_ms": 0.258,
+      "p95_ms": 0.608,
+      "p99_ms": 0.791,
+      "max_ms": 0.791,
+      "origin_cache_hit_ratio": 1.0
+    },
+    "login_orchestration": {
+      "samples": 8,
+      "mean_ms": 141.714,
+      "p50_ms": 142.277,
+      "p95_ms": 146.4,
+      "p99_ms": 146.4,
+      "max_ms": 146.4,
+      "estimated_argon2id_ipc_delta_ms": 31.061
+    },
+    "session_refresh": {
+      "samples": 8,
+      "mean_ms": 111.178,
+      "p50_ms": 111.216,
+      "p95_ms": 112.603,
+      "p99_ms": 112.603,
+      "max_ms": 112.603
+    },
+    "logout": {
+      "samples": 8,
+      "mean_ms": 108.934,
+      "p50_ms": 108.036,
+      "p95_ms": 112.908,
+      "p99_ms": 112.908,
+      "max_ms": 112.908
+    },
+    "security_provider_local_ipdb": {
+      "external_api_calls": 0,
+      "mode": "local_cidr_and_cgnat_in_memory",
+      "included_in_login_ms": true
+    },
+    "concurrent_auth_under_16_large_downloads": {
+      "samples": 6,
+      "mean_ms": 124.473,
+      "p50_ms": 137.635,
+      "p95_ms": 150.749,
+      "p99_ms": 150.749,
+      "max_ms": 150.749
+    },
+    "dependency_unavailability": {
+      "samples": 10,
+      "mean_ms": 0.155,
+      "p50_ms": 0.137,
+      "p95_ms": 0.278,
+      "p99_ms": 0.278,
+      "max_ms": 0.278,
+      "timeout_rate": 0.0,
+      "fail_safe_503_rate": 1.0
+    }
+  },
+  "server_pulse": {
+    "cache": {
+      "bins": [
+        293,
+        22,
+        4,
+        0,
+        0,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "cancelled": 0,
+      "http_4xx": 0,
+      "http_5xx": 0,
+      "responses": 322,
+      "sum_us": 3611
+    },
+    "dashboard": {
+      "bins": [
+        0,
+        0,
+        1,
+        1,
+        1,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "cancelled": 0,
+      "http_4xx": 0,
+      "http_5xx": 0,
+      "responses": 3,
+      "sum_us": 548
+    },
+    "discovery": {
+      "bins": [
+        955,
+        42,
+        3,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "cancelled": 0,
+      "http_4xx": 0,
+      "http_5xx": 0,
+      "responses": 1000,
+      "sum_us": 3899
+    },
+    "health": {
+      "bins": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "cancelled": 0,
+      "http_4xx": 0,
+      "http_5xx": 0,
+      "responses": 0,
+      "sum_us": 0
+    },
+    "login": {
+      "bins": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        14,
+        0,
+        0,
+        0
+      ],
+      "cancelled": 0,
+      "http_4xx": 0,
+      "http_5xx": 0,
+      "responses": 15,
+      "sum_us": 2060305
+    },
+    "logout": {
+      "bins": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        8,
+        0,
+        0,
+        0
+      ],
+      "cancelled": 0,
+      "http_4xx": 0,
+      "http_5xx": 0,
+      "responses": 8,
+      "sum_us": 863136
+    },
+    "other": {
+      "bins": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "cancelled": 0,
+      "http_4xx": 0,
+      "http_5xx": 0,
+      "responses": 0,
+      "sum_us": 0
+    },
+    "refresh": {
+      "bins": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        8,
+        0,
+        0,
+        0
+      ],
+      "cancelled": 0,
+      "http_4xx": 0,
+      "http_5xx": 0,
+      "responses": 8,
+      "sum_us": 882515
+    }
+  },
+  "security_telemetry": {
+    "attempts": {
+      "account_throttled": 0,
+      "spray_throttled": 0,
+      "suspicious_logins": 0
+    },
+    "providers": {
+      "decisions": {
+        "allow": 15,
+        "observe": 0,
+        "rate_limit": 0,
+        "require_verification": 0,
+        "temporary_restriction": 0
+      },
+      "proxycheck": null
+    },
+    "turnstile": {
+      "enabled": false,
+      "fallbacks": 0,
+      "outages": 0,
+      "rejected": 0,
+      "verified": 0
+    }
+  }
+}

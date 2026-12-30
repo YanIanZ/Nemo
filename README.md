@@ -1,53 +1,50 @@
 # Nemo
 
-Nemo is a Rust rewrite and upgrade of Wureta HTTPS built with
-[Comfort Framework](https://github.com/YanIanZ/Comfort). It handles HTTPS
-discovery and login for Kelp QA.
+![Version](https://img.shields.io/badge/version-0.9.0--beta-blue)
+![Status](https://img.shields.io/badge/status-foundation--complete-teal)
+![Verification](https://img.shields.io/badge/local%20%26%20Kelp%20N1--N6-verified-success)
+![External Qualification](https://img.shields.io/badge/live%20edge%20%26%20soak-0.9.1--beta%20pending-amber)
+![License](https://img.shields.io/badge/license-A2NC--1.0-lightgrey)
 
-Nemo uses [A2NC 1.0](LICENSE), a custom source-available license that adds
-restrictions on Claude usage to the Apache License 2.0 terms.
+Nemo is the dedicated Rust HTTPS discovery, account security, traffic protection, and content delivery service for **Kelp**, built on [Comfort Framework](https://github.com/YanIanZ/Comfort) (`1c00bbb3b4d3ccb99c190322af37a8a7ef8ff612`). Nemo succeeds Wureta HTTPS with a single authoritative Rust runtime (`nemo` + `nemo-registry`), preserving `nemo.py` strictly as a local loopback compatibility reference.
 
-## Python reference implementation
+Nemo is licensed under [A2NC 1.0](LICENSE).
 
-Nemo serves HTTPS discovery for local Kelp QA. It accepts POST requests at
-`/growtopia/server_data.php` and advertises the loopback UDP endpoint supplied
-at launch. Nemo and Kelp run as separate processes. Nemo uses the Python 3
-standard library and requires a TLS certificate and private key. With `--control-socket`, Nemo serves the QA login dashboard and forwards login
-and registration to Kelp over its Unix socket.
+## Core Responsibilities
 
-```sh
-python3 -B nemo.py --cert /path/to/discovery.crt --key /path/to/discovery.key \
-  --udp-port 64645 --https-port 8443 --login-host localhost
+- **HTTPS & TLS Lifecycle (`0.2.0-alpha`)**: TLS 1.2/1.3 with ALPN (`h2`, `http/1.1`), strict `0600` private-key validation, certificate lifetime monitoring, atomic `SIGHUP` certificate/SNI rotation, optional mTLS (Cloudflare Authenticated Origin Pulls), `/healthz` vs `/readyz`, and loopback-by-default listeners.
+- **Account Security & Kelp Control v1 (`0.1.0-dev`–`0.3.0-alpha`)**: Exclusive protection of Kelp-owned accounts without duplicate password storage. Generation-isolated `__Host-nemo_session-<gen>` (900s) and `__Host-nemo_logout-<gen>` (86,400s) cookies, late and retryable logout, remembered login (`op 6`), per-account HMAC progressive backoff, per-subnet (`/24`, `/64`) password-spraying defense, and zero-leak secret redaction.
+- **Layered Traffic Protection (`0.4.0-alpha`)**: Isolated Comfort `ShieldEngine` budgets across `Health`, `Discovery`, `Login`, `Registration`, `Refresh`, `Logout`, `AssetMetadata`, and `LargeAssetDownload`, RAII per-IP active connection caps, `AppFirewallFallback` temporary cooldowns, and request hygiene blocking traversal, smuggling, and cache-poisoning headers.
+- **Cloudflare & Optional Security Intelligence (`0.5.0-alpha`)**: Explicit trusted-proxy client IP restoration (`CF-Connecting-IP`, `X-Forwarded-For`), optional server-side Cloudflare Turnstile verification with single-use replay tracking and outage fallback, offline Local IP Intelligence CIDR DB (RFC 6598 CGNAT & WireGuard aware), and optional ProxyCheck.io v3 adapter with coalesced TTL caching, circuit breaker, and spending quotas.
+- **4-Layer CDN & Download Acceleration (`0.6.0-alpha`–`0.7.0-alpha`)**: Authorized `items.dat` distribution, Ed25519-signed Format 1 custom item catalogs, `HEAD` / `ETag` / `Last-Modified` / `Range` (`206` / `416`), publication-time `.br` (Brotli) and `.gz` (Gzip) sidecars, 64 MiB disk-backed 16 KiB streaming (`large_assets`), and bounded LRU HTTPS/R2 origin caching with `warm_keys`.
+- **Measured Efficiency & Reliability (`0.8.0-alpha`)**: `5.81 MiB` measured idle RSS (`7.16 MiB` while streaming 8 MiB disk bundles), `3.9 µs` mean server-side discovery handler latency (`0.324 ms` loopback TLS p95), and explicit fail-safe `503` degraded operation during Kelp or disk faults.
+
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    Client["Authorized Client / Browser"] -->|"HTTPS TLS 1.2/1.3 (h2, http/1.1)"| Edge["Optional Cloudflare / Trusted Proxy"]
+    Edge -->|"Direct Peer or Verified CF-Connecting-IP"| Gate["Nemo Comfort TLS + Route Shield"]
+    Gate -->|"Discovery / Health"| Disc["POST /growtopia/server_data.php\nGET /healthz, /readyz"]
+    Gate -->|"Auth / Refresh / Logout"| Auth["Identity & Risk Guard\n(Turnstile / Local IP DB / ProxyCheck)"]
+    Auth -->|"Unix Control Socket v1 (UID-verified)"| Kelp["Kelp Authoritative Account & World Server"]
+    Gate -->|"GET / HEAD / Range /cache/*"| CDN["Nemo Origin Cache\n(Immutable SHA-256, .br/.gz, 64 MiB Disk Stream)"]
+    CDN -->|"Coalesced Miss"| Store["Signed Release Replica / Optional R2 or HTTPS Origin"]
 ```
 
-Use a certificate that matches the discovery hostname. To verify locally, send a
-POST with curl and pass the public certificate using `--cacert`. The response
-should advertise the UDP port of your running Kelp QA instance.
+## Quickstart (Local Loopback Default)
 
-## macOS client compatibility
+Build with locked dependencies against the pinned Comfort revision:
 
-For the existing Wureta local QA setup, the five discovery aliases
-`growtopia1.com`, `growtopia2.com`, `www.growtopia1.com`,
-`www.growtopia2.com`, and `beta.growtopiagame.com` resolve to loopback.
-Check existing entries with `dscacheutil -q host -a name HOSTNAME` before
-changing hosts. Stock-client discovery uses HTTPS port 443 and a certificate
-trusted by the client.
+```sh
+cargo build --locked --bins --example sync
+```
 
-The Wureta reference also serves a login dashboard, credential submission at
-`/player/growid/login/validate`, and a checktoken route. Nemo serves
-discovery and fresh-account authentication through the private Kelp control
-socket. The HTTPS response delivers the short-lived Kelp ticket. Saved-token
-refresh requires a fresh login. Official client interoperability remains open. The legacy response format includes an encoded reusable password
-and is unsuitable for Kelp's UDP authentication.
-
-## Rust foundation
-
-The Rust executable uses Comfort's TLS manager and serves the discovery route.
-Build with `cargo build --locked`, then launch `nemo CONFIG.json` with a QA
-configuration such as:
+Create a minimal loopback configuration `qa.json` (using disposable `0600` TLS keys and synthetic account directory):
 
 ```json
 {
+  "deployment_mode": "local",
   "listen": "127.0.0.1:8443",
   "game": "127.0.0.1:64645",
   "login_host": "localhost",
@@ -57,16 +54,75 @@ configuration such as:
 }
 ```
 
-Run `bash tests/https.sh /path/to/debug/nemo` for the TLS discovery regression.
-The Rust login route uses the optional Kelp control socket. Run
-`python3 -B tests/kelp_login.py https://localhost:8446 CERT ENET_CLIENT UDP_PORT`
-against a local Kelp QA server and Rust Nemo instance to test registration, login,
-credential rejection and single-use ticket redemption. Use a disposable account store.
-See [release blockers](BLOCKERS.md) for the official client acceptance gate.
+Validate configuration and launch:
 
-Nemo automatically saves an HTTPS-only browser session after login for up to
-15 minutes while Kelp remains running. The game ticket can still be used only
-once. On return, a WebView that retained the cookie attempts saved login
-automatically. Run the integration script with `--saved-world` against
-Kelp configured for native catalog and world QA to verify refresh rotation and
-map delivery using the independent client.
+```sh
+target/debug/nemo --check-config qa.json
+target/debug/nemo qa.json
+```
+
+> **macOS local QA note**: Stock client local discovery maps `growtopia1.com`, `growtopia2.com`, `www.growtopia1.com`, `www.growtopia2.com`, and `beta.growtopiagame.com` to `127.0.0.1` on port `443` (`dscacheutil -q host -a name HOSTNAME`). `nemo.py` remains available only for loopback standard-library reference comparisons and refuses non-loopback binds.
+
+## Verification Suite
+
+Run formatting, lints, unit tests, standalone HTTPS/CDN/security/reliability suites, and the `0.9.1-beta` qualification preflight:
+
+```sh
+export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo clippy --locked --all-targets --features qa-native-refresh -- -D warnings
+cargo test --locked
+cargo test --locked --features qa-native-refresh
+cargo build --locked --bins --example sync
+
+D="$CARGO_TARGET_DIR/debug"
+bash tests/https.sh "$D/nemo"
+python3 -B tests/native_control.py "$D/nemo"
+python3 -B tests/delivery.py "$D"
+for t in range stream pulse origin_qa acceleration; do
+  python3 -B "tests/$t.py" "$D/nemo"
+done
+python3 -B tests/reliability.py "$D"
+python3 -B tools/qualify_0_9_1.py --mode preflight --bin-dir "$D"
+```
+
+With a paired local Kelp 0.9 build (`kelp-server` + `transport/{enet_host,enet_client,enet_pipe}`):
+
+```sh
+python3 -B tests/kelp_lifecycle.py /path/to/kelp /path/to/kelp/target "$D/nemo"
+python3 -B tests/kelp_qa.py /path/to/kelp/target --protocol 230 --handoff --observers --nemo "$D/nemo"
+```
+
+## Documentation Index
+
+Build the consolidated mdBook developer handbook locally with `mdbook build docs` (configured in [docs/book.toml](docs/book.toml)).
+
+### Core Engineering & Operations
+- [Official Roadmap (`0.1.0-dev`–`1.0.0`)](ROADMAP.md)
+- [System Architecture](ARCHITECTURE.md)
+- [Security Boundary & Controls](SECURITY.md)
+- [Contributing Guidelines](CONTRIBUTING.md)
+- [Changelog](CHANGELOG.md)
+- [Configuration Reference](docs/CONFIGURATION.md)
+- [HTTPS Deployment Guide](DEPLOYMENT.md)
+- [Troubleshooting Guide](docs/TROUBLESHOOTING.md)
+- [Backup & Recovery Guide](docs/RECOVERY.md)
+- [Remaining External Blockers](BLOCKERS.md)
+
+### Integrations & Account Protection
+- [Kelp Integration Guide (Auth v1 & Signed Registry)](KELP_INTEGRATION.md)
+- [Kelp logout contract and paired QA](docs/KELP_QA.md)
+- [Comfort Framework Integration Guide](docs/COMFORT_INTEGRATION.md)
+- [Account Security Documentation](docs/ACCOUNT_SECURITY.md)
+- [Cloudflare Deployment & Turnstile Guide](docs/CLOUDFLARE.md)
+- [ProxyCheck & IP Intelligence Guide](docs/PROXYCHECK.md)
+
+### Content Delivery & Qualification
+- [CDN Administration Guide](CDN.md)
+- [`items.dat` Publication Guide](docs/ITEMS_DAT_PUBLICATION.md)
+- [Custom Item Publication Guide (`nemo-registry`)](ITEM_REGISTRY.md)
+- [Optional NMD1 Delta Updates](DELTA.md)
+- [Cache Invalidation Guide](docs/CACHE_INVALIDATION.md)
+- [Benchmark Methodology & `0.8.0` Measurements](PERFORMANCE.md)
+- [`0.9.1-beta` Qualification Checklist & Soak Plan](docs/QUALIFICATION_0_9_1.md)
