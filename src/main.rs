@@ -214,10 +214,14 @@ impl Edge {
         use hyper::body::Body;
         let timer = pulse::start(request.uri().path());
         let response = self.inner_route(request, ip, trace).await?;
-        timer.finish(
-            response.status(),
-            response.body().size_hint().exact().unwrap_or(0),
-        );
+        let planned_bytes = response
+            .extensions()
+            .get::<stream::FileRange>()
+            .map_or_else(
+                || response.body().size_hint().exact().unwrap_or(0),
+                |f| f.length,
+            );
+        timer.finish(response.status(), planned_bytes);
         Ok(response)
     }
 
@@ -693,8 +697,9 @@ fn signal(kind: tokio::signal::unix::SignalKind) -> io::Result<tokio::signal::un
 fn load_cache(
     cfg: &config::Config,
 ) -> Result<Arc<cache::Cache>, Box<dyn std::error::Error + Send + Sync>> {
-    let mut cache = cache::Cache::load(
+    let mut cache = cache::Cache::load_with_large(
         &cfg.cache,
+        &cfg.large_assets,
         cfg.cache_origin.as_ref(),
         cfg.items_dat.as_deref(),
         cfg.deployment_mode == config::DeploymentMode::Local,
@@ -780,6 +785,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .map(Arc::new);
     let trace_budget = Arc::new(AtomicUsize::new(if cfg.trace_auth { 100 } else { 0 }));
     gate.metrics.set_ready(true);
+    {
+        let initial_cache = cache.read().unwrap_or_else(|e| e.into_inner()).clone();
+        tokio::spawn(async move {
+            initial_cache.warm_origin().await;
+        });
+    }
     let mut tasks = JoinSet::new();
     let shutdown = async {
         #[cfg(unix)]

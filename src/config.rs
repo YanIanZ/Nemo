@@ -139,6 +139,8 @@ pub struct Config {
     #[serde(default)]
     pub cache: std::collections::BTreeMap<String, PathBuf>,
     #[serde(default)]
+    pub large_assets: std::collections::BTreeMap<String, PathBuf>,
+    #[serde(default)]
     pub sni: std::collections::BTreeMap<String, Certificate>,
     pub certificate: PathBuf,
     pub private_key: PathBuf,
@@ -305,6 +307,8 @@ pub struct Origin {
     pub host: Option<String>,
     pub prefix: Option<String>,
     pub max_bytes: Option<usize>,
+    #[serde(default)]
+    pub warm_keys: Vec<String>,
     pub keys: Vec<String>,
 }
 

@@ -141,6 +141,31 @@ impl Origin {
         value.ok_or(StatusCode::NOT_FOUND)
     }
 
+    pub async fn warm(&self, keys: &[String]) {
+        for key in keys {
+            if self.slots.contains_key(key) {
+                let _ = self.get(key).await;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub async fn invalidate(&self, target: Option<&str>) -> usize {
+        let mut cleared = 0usize;
+        for (key, slot_arc) in &self.slots {
+            if target.is_none_or(|t| t == key) {
+                let mut guard = slot_arc.lock().await;
+                if let Some(mut old) = guard.take() {
+                    cleared += 1;
+                    if let Some(asset) = old.value.take() {
+                        self.release_bytes(asset.len());
+                    }
+                }
+            }
+        }
+        cleared
+    }
+
     fn release_bytes(&self, count: usize) {
         if let Ok(mut used) = self.used_bytes.lock() {
             *used = used.saturating_sub(count);
@@ -224,5 +249,54 @@ impl Origin {
             result = &mut consume => result,
             result = connection => { result?; consume.await }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn selective_origin_invalidation_releases_slots_and_bytes() {
+        let dir = std::env::temp_dir().join(format!("nemo-orig-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (cert, _) = comfort_security::tls::generate_self_signed_pem(&["localhost"]).unwrap();
+        let ca_path = dir.join("ca.pem");
+        std::fs::write(&ca_path, cert).unwrap();
+
+        let origin = Origin::new(
+            &config::Origin {
+                address: "127.0.0.1:9443".parse().unwrap(),
+                ca: Some(ca_path),
+                host: None,
+                prefix: None,
+                max_bytes: None,
+                warm_keys: Vec::new(),
+                keys: vec!["k1".into(), "k2".into()],
+            },
+            true,
+        )
+        .unwrap();
+
+        for k in ["k1", "k2"] {
+            *origin.slots[k].lock().await = Some(CachedSlot {
+                until: Instant::now() + Duration::from_secs(60),
+                last_hit: Instant::now(),
+                value: Some(Asset::with_modified(
+                    Bytes::from_static(b"1234"),
+                    SystemTime::now(),
+                )),
+            });
+        }
+        *origin.used_bytes.lock().unwrap() = 8;
+
+        assert_eq!(origin.invalidate(Some("k1")).await, 1);
+        assert_eq!(*origin.used_bytes.lock().unwrap(), 4);
+        assert!(origin.slots["k1"].lock().await.is_none());
+        assert!(origin.slots["k2"].lock().await.is_some());
+
+        assert_eq!(origin.invalidate(None).await, 1);
+        assert_eq!(*origin.used_bytes.lock().unwrap(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
