@@ -143,8 +143,8 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 
 [[package]]
 name = "comfort-core"
-version = "1.2.0-rc.1"
-source = "git+https://github.com/YanIanZ/Comfort.git?rev=1c00bbb3b4d3ccb99c190322af37a8a7ef8ff612#1c00bbb3b4d3ccb99c190322af37a8a7ef8ff612"
+version = "1.7.0-dev.1"
+source = "git+https://github.com/YanIanZ/Comfort.git?rev=30e76a976ec46aeb031f3b5ce0efb44585a8f4ff#30e76a976ec46aeb031f3b5ce0efb44585a8f4ff"
 dependencies = [
  "bytes",
  "serde",
@@ -156,8 +156,8 @@ dependencies = [
 
 [[package]]
 name = "comfort-security"
-version = "1.2.0-rc.1"
-source = "git+https://github.com/YanIanZ/Comfort.git?rev=1c00bbb3b4d3ccb99c190322af37a8a7ef8ff612#1c00bbb3b4d3ccb99c190322af37a8a7ef8ff612"
+version = "1.7.0-dev.1"
+source = "git+https://github.com/YanIanZ/Comfort.git?rev=30e76a976ec46aeb031f3b5ce0efb44585a8f4ff#30e76a976ec46aeb031f3b5ce0efb44585a8f4ff"
 dependencies = [
  "argon2",
  "base64",

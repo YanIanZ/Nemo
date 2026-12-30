@@ -13,8 +13,8 @@ publish = false
 qa-native-refresh = []
 
 [dependencies]
-comfort-core = { git = "https://github.com/YanIanZ/Comfort.git", rev = "1c00bbb3b4d3ccb99c190322af37a8a7ef8ff612" }
-comfort-security = { git = "https://github.com/YanIanZ/Comfort.git", rev = "1c00bbb3b4d3ccb99c190322af37a8a7ef8ff612" }
+comfort-core = { git = "https://github.com/YanIanZ/Comfort.git", rev = "30e76a976ec46aeb031f3b5ce0efb44585a8f4ff" }
+comfort-security = { git = "https://github.com/YanIanZ/Comfort.git", rev = "30e76a976ec46aeb031f3b5ce0efb44585a8f4ff" }
 http-body-util = "0.1"
 httpdate = "1"
 hyper = { version = "1", features = ["http1", "http2", "server", "client"] }
