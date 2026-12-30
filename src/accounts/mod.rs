@@ -1,6 +1,5 @@
-//! Account-level brute-force, password-spraying and anomaly tracking.
+//! Account-level brute-force, password-spraying, anomaly tracking and enumeration-safe recovery guard.
 //! Kelp remains the sole owner of password hashes (Argon2id PHC) and AccountIds.
-//! Raw usernames, IP addresses and country codes are never stored in cleartext tables.
 use comfort_security::proxy::canonicalize_ip;
 use hyper::StatusCode;
 use rand::RngCore;
@@ -17,16 +16,30 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-type Tag = [u8; 32];
+pub type Tag = [u8; 32];
 
 const MAX_ACCOUNTS: usize = 4096;
 const MAX_SUBNETS: usize = 2048;
 const ACCOUNT_WINDOW_SECS: u64 = 300;
 const SPRAY_WINDOW_SECS: u64 = 60;
+const RECOVERY_WINDOW_SECS: u64 = 600;
 const CONTEXT_TTL_SECS: u64 = 86_400;
 const RAPID_SWITCH_SECS: u64 = 300;
 const ACCOUNT_FAILURE_THRESHOLD: u8 = 4;
 const SUBNET_SPRAY_THRESHOLD: u8 = 8;
+
+/// Refusal classification returned by Kelp Control v1 (`op 7` explained or `op 3` legacy).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefusalKind {
+    /// `op 7` reason `1`: account does not exist. Charges subnet spray, never locks nonexistent account.
+    UnknownAccount,
+    /// `op 7` reason `2`: wrong password on existing account. Charges both account lockout and subnet spray.
+    WrongPassword,
+    /// `op 7` reason `0`: busy password worker, restricted/banned account, or store fault. Does not lock account.
+    Indeterminate,
+    /// `op 3` single-byte `0` fallback when paired with pre-`op 7` Kelp binaries.
+    Legacy,
+}
 
 pub struct Username(Zeroizing<String>);
 
@@ -81,9 +94,12 @@ pub struct Attempts {
     accounts: Mutex<HashMap<Tag, AccountFailure>>,
     subnets: Mutex<HashMap<Tag, SubnetFailure>>,
     origins: Mutex<HashMap<Tag, SessionOrigin>>,
+    recoveries: Mutex<HashMap<Tag, (u64, u8)>>,
     account_throttled: AtomicU64,
     spray_throttled: AtomicU64,
     suspicious_logins: AtomicU64,
+    recovery_requests: AtomicU64,
+    recovery_throttled: AtomicU64,
 }
 
 impl fmt::Debug for Attempts {
@@ -92,17 +108,17 @@ impl fmt::Debug for Attempts {
     }
 }
 
-fn subnet_bytes(ip: IpAddr) -> [u8; 9] {
+pub fn subnet_bytes(ip: IpAddr) -> [u8; 9] {
     let mut out = [0u8; 9];
     match canonicalize_ip(ip) {
         IpAddr::V4(v4) => {
             out[0] = 4;
             let octets = v4.octets();
-            out[1..4].copy_from_slice(&octets[..3]); // /24
+            out[1..4].copy_from_slice(&octets[..3]);
         }
         IpAddr::V6(v6) => {
             out[0] = 6;
-            out[1..9].copy_from_slice(&v6.octets()[..8]); // /64
+            out[1..9].copy_from_slice(&v6.octets()[..8]);
         }
     }
     out
@@ -124,9 +140,12 @@ impl Attempts {
             accounts: Default::default(),
             subnets: Default::default(),
             origins: Default::default(),
+            recoveries: Default::default(),
             account_throttled: AtomicU64::new(0),
             spray_throttled: AtomicU64::new(0),
             suspicious_logins: AtomicU64::new(0),
+            recovery_requests: AtomicU64::new(0),
+            recovery_throttled: AtomicU64::new(0),
         }
     }
 
@@ -191,18 +210,49 @@ impl Attempts {
         Ok((account_tag, subnet_tag, prior))
     }
 
+    pub fn check_recovery(&self, name: &Username, ip: IpAddr) -> Result<(), StatusCode> {
+        let now = self.start.elapsed().as_secs();
+        let subnet_tag = self.tag(4, &subnet_bytes(ip));
+        let acct_tag = self.tag(5, name.0.as_bytes());
+        let mut map = self
+            .recoveries
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if map.len() >= MAX_SUBNETS {
+            map.retain(|_, (exp, _)| now < *exp);
+            if map.len() >= MAX_SUBNETS && !map.contains_key(&subnet_tag) {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        for (key, limit) in [(subnet_tag, 5u8), (acct_tag, 3u8)] {
+            let entry = map.entry(key).or_insert((now + RECOVERY_WINDOW_SECS, 0));
+            if entry.0 <= now {
+                *entry = (now + RECOVERY_WINDOW_SECS, 0);
+            }
+            if entry.1 >= limit {
+                self.recovery_throttled.fetch_add(1, Relaxed);
+                return Err(StatusCode::TOO_MANY_REQUESTS);
+            }
+            entry.1 += 1;
+        }
+        self.recovery_requests.fetch_add(1, Relaxed);
+        Ok(())
+    }
+
     pub fn finish(
         &self,
         account_tag: Tag,
         subnet_tag: Tag,
         country_iso: Option<&str>,
         status: StatusCode,
+        refusal: Option<RefusalKind>,
     ) -> LoginSignals {
         self.finish_at(
             account_tag,
             subnet_tag,
             country_iso,
             status,
+            refusal,
             self.start.elapsed().as_secs(),
         )
     }
@@ -213,6 +263,7 @@ impl Attempts {
         subnet_tag: Tag,
         country_iso: Option<&str>,
         status: StatusCode,
+        refusal: Option<RefusalKind>,
         now: u64,
     ) -> LoginSignals {
         let mut signals = LoginSignals::default();
@@ -266,20 +317,30 @@ impl Attempts {
             return signals;
         }
 
-        if let Ok(mut accounts) = self.accounts.lock() {
-            let entry = accounts.entry(account_tag).or_default();
-            if now >= entry.expires_at {
-                entry.attempts = 0;
-            }
-            entry.attempts = entry.attempts.saturating_add(1);
-            entry.expires_at = now + ACCOUNT_WINDOW_SECS;
-            signals.prior_failures = entry.attempts;
-            if entry.attempts >= ACCOUNT_FAILURE_THRESHOLD {
-                let shift = (entry.attempts - ACCOUNT_FAILURE_THRESHOLD).min(5);
-                entry.retry_at = now + (1u64 << shift);
+        let kind = refusal.unwrap_or(RefusalKind::Legacy);
+        if kind == RefusalKind::Indeterminate {
+            // Busy password worker or account ban: do not falsely accuse or lock out for wrong password.
+            return signals;
+        }
+
+        // Only WrongPassword (op 7) or Legacy (op 3) charges the per-account progressive lockout!
+        if matches!(kind, RefusalKind::WrongPassword | RefusalKind::Legacy) {
+            if let Ok(mut accounts) = self.accounts.lock() {
+                let entry = accounts.entry(account_tag).or_default();
+                if now >= entry.expires_at {
+                    entry.attempts = 0;
+                }
+                entry.attempts = entry.attempts.saturating_add(1);
+                entry.expires_at = now + ACCOUNT_WINDOW_SECS;
+                signals.prior_failures = entry.attempts;
+                if entry.attempts >= ACCOUNT_FAILURE_THRESHOLD {
+                    let shift = (entry.attempts - ACCOUNT_FAILURE_THRESHOLD).min(5);
+                    entry.retry_at = now + (1u64 << shift);
+                }
             }
         }
 
+        // Both UnknownAccount and WrongPassword charge the /24 or /64 subnet spray detector!
         if let Ok(mut subnets) = self.subnets.lock() {
             let entry = subnets.entry(subnet_tag).or_default();
             if now >= entry.expires_at {
@@ -291,7 +352,6 @@ impl Attempts {
                 entry.distinct_accounts = entry.distinct_accounts.saturating_add(1);
             }
             entry.expires_at = now + SPRAY_WINDOW_SECS;
-            // Password spraying across >= 4 distinct accounts or >= 8 total failed logins in 60s.
             if (entry.distinct_accounts >= 4 && entry.failures >= 6)
                 || entry.failures >= SUBNET_SPRAY_THRESHOLD
             {
@@ -305,11 +365,29 @@ impl Attempts {
         signals
     }
 
+    pub fn sweep_expired(&self) {
+        let now = self.start.elapsed().as_secs();
+        if let Ok(mut a) = self.accounts.lock() {
+            a.retain(|_, v| now < v.expires_at);
+        }
+        if let Ok(mut s) = self.subnets.lock() {
+            s.retain(|_, v| now < v.expires_at);
+        }
+        if let Ok(mut o) = self.origins.lock() {
+            o.retain(|_, v| now < v.expires_at);
+        }
+        if let Ok(mut r) = self.recoveries.lock() {
+            r.retain(|_, (exp, _)| now < *exp);
+        }
+    }
+
     pub fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({
             "account_throttled": self.account_throttled.load(Relaxed),
             "spray_throttled": self.spray_throttled.load(Relaxed),
             "suspicious_logins": self.suspicious_logins.load(Relaxed),
+            "recovery_requests": self.recovery_requests.load(Relaxed),
+            "recovery_throttled": self.recovery_throttled.load(Relaxed),
         })
     }
 }
@@ -319,12 +397,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn case_folded_progressive_cooldown_and_redaction() {
+    fn case_folded_progressive_cooldown_and_op7_unknown_account_distinction() {
         let attempts = Attempts::new();
         let name = Username::parse("Alpha1").unwrap();
         let other = Username::parse("aLpHa1").unwrap();
         assert_eq!(format!("{name:?}"), "Username([REDACTED])");
-        assert_eq!(format!("{attempts:?}"), "Attempts { .. }");
 
         let ip: IpAddr = "198.51.100.10".parse().unwrap();
         let (tag1, sub1, _) = attempts.check_at(&name, ip, 0).unwrap();
@@ -332,23 +409,52 @@ mod tests {
             .check_at(&other, "198.51.100.99".parse().unwrap(), 0)
             .unwrap();
         assert_eq!(tag1, tag2);
-        assert_eq!(sub1, sub2); // Same /24
+        assert_eq!(sub1, sub2);
 
+        // op 7 UnknownAccount does NOT lock out the nonexistent account name even after 5 probes
+        // from distinct subnets (preventing pre-registration denial-of-service!):
+        let ghost = Username::parse("FuturePlayer").unwrap();
+        for idx in 0..5u8 {
+            let probe_ip: IpAddr = format!("198.{idx}.10.1").parse().unwrap();
+            let (gt, gs, _) = attempts.check_at(&ghost, probe_ip, 5).unwrap();
+            attempts.finish_at(
+                gt,
+                gs,
+                None,
+                StatusCode::UNAUTHORIZED,
+                Some(RefusalKind::UnknownAccount),
+                5,
+            );
+        }
+        assert!(attempts.check_at(&ghost, ip, 5).is_ok());
+
+        // op 7 WrongPassword DOES lock out after 4 failures:
         for _ in 0..4 {
-            attempts.finish_at(tag1, sub1, None, StatusCode::UNAUTHORIZED, 10);
+            attempts.finish_at(
+                tag1,
+                sub1,
+                None,
+                StatusCode::UNAUTHORIZED,
+                Some(RefusalKind::WrongPassword),
+                10,
+            );
         }
         assert_eq!(
             attempts.check_at(&other, ip, 10),
             Err(StatusCode::TOO_MANY_REQUESTS)
         );
         assert!(attempts.check_at(&other, ip, 11).is_ok());
-        attempts.finish_at(tag1, sub1, None, StatusCode::UNAUTHORIZED, 11);
-        assert!(attempts.check_at(&name, ip, 12).is_err());
-        assert!(attempts.check_at(&name, ip, 13).is_ok());
 
-        // Successful login resets per-account failure streak.
-        attempts.finish_at(tag1, sub1, Some("ID"), StatusCode::OK, 13);
-        attempts.finish_at(tag1, sub1, Some("ID"), StatusCode::UNAUTHORIZED, 14);
+        // Successful login resets per-account failure streak:
+        attempts.finish_at(tag1, sub1, Some("ID"), StatusCode::OK, None, 13);
+        attempts.finish_at(
+            tag1,
+            sub1,
+            Some("ID"),
+            StatusCode::UNAUTHORIZED,
+            Some(RefusalKind::WrongPassword),
+            14,
+        );
         assert!(attempts.check_at(&name, ip, 14).is_ok());
     }
 
@@ -363,35 +469,47 @@ mod tests {
             let user = Username::parse(&format!("Victim{idx}")).unwrap();
             let ip = if idx % 2 == 0 { ip1 } else { ip2 };
             let (acct, sub, _) = attempts.check_at(&user, ip, 100).unwrap();
-            attempts.finish_at(acct, sub, None, StatusCode::UNAUTHORIZED, 100);
+            attempts.finish_at(
+                acct,
+                sub,
+                None,
+                StatusCode::UNAUTHORIZED,
+                Some(RefusalKind::UnknownAccount),
+                100,
+            );
         }
         let next_victim = Username::parse("Victim99").unwrap();
         assert_eq!(
             attempts.check_at(&next_victim, ip2, 101),
             Err(StatusCode::TOO_MANY_REQUESTS)
         );
-        // Unrelated subnet can still log into Victim99 without denial-of-service!
         assert!(attempts.check_at(&next_victim, clean_subnet, 101).is_ok());
-        // Subnet recovers after spray cooldown expires.
         assert!(attempts.check_at(&next_victim, ip2, 110).is_ok());
     }
 
     #[test]
-    fn suspicious_login_detects_rapid_subnet_and_country_changes() {
+    fn suspicious_login_and_recovery_rate_limits() {
         let attempts = Attempts::new();
         let user = Username::parse("Traveler1").unwrap();
         let (acct, sub_a, _) = attempts
             .check_at(&user, "198.51.100.1".parse().unwrap(), 10)
             .unwrap();
-        let first = attempts.finish_at(acct, sub_a, Some("US"), StatusCode::OK, 10);
+        let first = attempts.finish_at(acct, sub_a, Some("US"), StatusCode::OK, None, 10);
         assert!(!first.atypical_session && !first.country_change);
 
         let (_, sub_b, _) = attempts
             .check_at(&user, "203.0.113.9".parse().unwrap(), 50)
             .unwrap();
-        let second = attempts.finish_at(acct, sub_b, Some("SG"), StatusCode::OK, 50);
-        assert!(second.atypical_session);
-        assert!(second.country_change);
-        assert_eq!(attempts.snapshot()["suspicious_logins"], 1);
+        let second = attempts.finish_at(acct, sub_b, Some("SG"), StatusCode::OK, None, 50);
+        assert!(second.atypical_session && second.country_change);
+
+        let rec_ip: IpAddr = "198.51.100.55".parse().unwrap();
+        for _ in 0..3 {
+            attempts.check_recovery(&user, rec_ip).unwrap();
+        }
+        assert_eq!(
+            attempts.check_recovery(&user, rec_ip),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
     }
 }

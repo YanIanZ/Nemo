@@ -1,14 +1,20 @@
-//! 4-Layer CDN origin, precompressed sidecar negotiation & large disk-backed asset streaming.
-//! Request paths never touch the filesystem directly; only allowlisted keys, signed releases and pinned origins are served.
-use super::{header, reply, Bytes, Full, Response, StatusCode};
-use crate::stream::FileRange;
+//! 4-Layer CDN origin, precompressed sidecar negotiation, large disk-backed asset streaming
+//! and bounded cache hit/miss/eviction metrics.
+pub mod origin;
+
+use crate::{content::stream::FileRange, routing::reply};
+use http_body_util::Full;
+use hyper::{body::Bytes, header, Response, StatusCode};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Read},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -42,13 +48,22 @@ struct LargeAsset {
     last_modified: header::HeaderValue,
 }
 
+#[derive(Default)]
+struct CacheStats {
+    hits: AtomicU64,
+    misses: AtomicU64,
+    not_modified: AtomicU64,
+    partials: AtomicU64,
+}
+
 pub struct Cache {
     local: BTreeMap<String, Asset>,
     large: BTreeMap<String, LargeAsset>,
-    origin: Option<Arc<crate::origin::Origin>>,
+    origin: Option<Arc<origin::Origin>>,
     origin_keys: BTreeSet<String>,
     warm_keys: Vec<String>,
     remaining: usize,
+    stats: CacheStats,
 }
 
 fn truncate_to_seconds(time: SystemTime) -> (u64, header::HeaderValue) {
@@ -157,7 +172,6 @@ fn already_compressed_path(path: &Path) -> bool {
         })
 }
 
-/// Validates RFC 1952 Gzip header magic (`1f 8b 08`) and 32-bit uncompressed `ISIZE` trailer.
 fn valid_gzip_sidecar(gz: &[u8], raw_len: usize) -> bool {
     if gz.len() < 18 || gz.len() >= raw_len || gz[0] != 0x1f || gz[1] != 0x8b || gz[2] != 0x08 {
         return false;
@@ -277,7 +291,6 @@ fn configurable(key: &str) -> bool {
         && !namespace(key, "registry")
 }
 
-// Hash aliases, duplicate bodies and byte ranges share a single backing allocation.
 fn insert_asset(assets: &mut BTreeMap<String, Asset>, key: String, asset: Asset) -> io::Result<()> {
     if assets.contains_key(&key) {
         return Err(io::Error::new(
@@ -358,18 +371,24 @@ impl Cache {
     #[cfg(test)]
     pub fn load(
         paths: &BTreeMap<String, PathBuf>,
-        origin: Option<&crate::config::Origin>,
+        origin: Option<&crate::configuration::Origin>,
         items: Option<&std::path::Path>,
         local_mode: bool,
     ) -> io::Result<Self> {
-        Self::load_with_large(paths, &BTreeMap::new(), origin, items, local_mode)
+        Self::load_with_large(
+            paths,
+            &BTreeMap::new(),
+            origin,
+            items.map(|path| (path, None)),
+            local_mode,
+        )
     }
 
     pub fn load_with_large(
         paths: &BTreeMap<String, PathBuf>,
         large_paths: &BTreeMap<String, PathBuf>,
-        origin: Option<&crate::config::Origin>,
-        items: Option<&std::path::Path>,
+        origin: Option<&crate::configuration::Origin>,
+        items: Option<(&std::path::Path, Option<&str>)>,
         local_mode: bool,
     ) -> io::Result<Self> {
         let mut assets = BTreeMap::new();
@@ -400,7 +419,7 @@ impl Cache {
             load_sidecars(&mut asset, path, &mut remaining)?;
             insert_asset(&mut assets, key.clone(), asset)?;
         }
-        if let Some(path) = items {
+        if let Some((path, digest)) = items {
             const MAX_ITEMS: usize = 8 * 1024 * 1024;
             let metadata = path.symlink_metadata()?;
             let limit = remaining.min(MAX_ITEMS);
@@ -417,13 +436,14 @@ impl Cache {
             if data.len() as u64 != metadata.len() {
                 return Err(io::Error::other("items.dat changed during read"));
             }
-            let hash = data.iter().fold(0x5555_5555_u32, |sum, byte| {
-                sum.rotate_left(5).wrapping_add(u32::from(*byte))
-            });
+            if digest.is_some_and(|expected| crate::content::catalog::sha256_hex(&data) != expected)
+            {
+                return Err(io::Error::other("catalog changed since verification"));
+            }
+            let hash = crate::content::catalog::rolling_kelp_checksum(&data);
             let key = format!("gtps-item-dat/{hash}.dat");
             remaining -= data.len();
-            let mut asset = Asset::with_modified(data.into(), modified);
-            load_sidecars(&mut asset, path, &mut remaining)?;
+            let asset = Asset::with_modified(data.into(), modified);
             insert_asset(&mut assets, key, asset)?;
         }
         if large_paths.len() > 64 {
@@ -482,11 +502,12 @@ impl Cache {
             local: assets,
             large,
             origin: origin
-                .map(|o| crate::origin::Origin::new(o, local_mode).map(Arc::new))
+                .map(|o| origin::Origin::new(o, local_mode).map(Arc::new))
                 .transpose()?,
             origin_keys,
             warm_keys,
             remaining,
+            stats: CacheStats::default(),
         })
     }
 
@@ -498,7 +519,37 @@ impl Cache {
         }
     }
 
-    /// Publish the caller's already verified release atomically at startup or reload.
+    pub fn sweep_expired(&self) {
+        if let Some(ref origin) = self.origin {
+            origin.sweep_expired();
+        }
+    }
+
+    pub fn snapshot(&self) -> serde_json::Value {
+        let hits = self.stats.hits.load(Relaxed);
+        let misses = self.stats.misses.load(Relaxed);
+        let total = hits + misses;
+        let ratio = if total > 0 {
+            ((hits as f64 / total as f64) * 10000.0).round() / 10000.0
+        } else {
+            1.0
+        };
+        serde_json::json!({
+            "hits": hits,
+            "misses": misses,
+            "hit_ratio": ratio,
+            "not_modified_304": self.stats.not_modified.load(Relaxed),
+            "range_partials_206": self.stats.partials.load(Relaxed),
+            "ram_used_bytes": TOTAL.saturating_sub(self.remaining),
+            "ram_budget_bytes": TOTAL,
+            "local_entries": self.local.len(),
+            "large_disk_entries": self.large.len(),
+            "origin_allowlist_entries": self.origin_keys.len(),
+            "origin": self.origin.as_ref().map(|o| o.snapshot()),
+        })
+    }
+
+    #[cfg(any(test, feature = "custom-items"))]
     pub fn add_release(&mut self, files: Vec<(String, Vec<u8>)>) -> io::Result<()> {
         let mut remaining = self.remaining;
         let mut seen = BTreeSet::new();
@@ -536,19 +587,29 @@ impl Cache {
         head_only: bool,
     ) -> Response<Full<Bytes>> {
         let Some(key) = resolve(key) else {
+            self.stats.misses.fetch_add(1, Relaxed);
             return reply(StatusCode::NOT_FOUND, Bytes::new());
         };
         if let Some(large) = self.large.get(&key) {
+            self.stats.hits.fetch_add(1, Relaxed);
             return self.serve_large(&key, large, headers, head_only);
         }
         let asset = if let Some(local) = self.local.get(&key) {
+            self.stats.hits.fetch_add(1, Relaxed);
             local.clone()
         } else if let Some(origin) = &self.origin {
             match origin.get(&key).await {
-                Ok(asset) => asset,
-                Err(status) => return reply(status, Bytes::new()),
+                Ok(asset) => {
+                    self.stats.hits.fetch_add(1, Relaxed);
+                    asset
+                }
+                Err(status) => {
+                    self.stats.misses.fetch_add(1, Relaxed);
+                    return reply(status, Bytes::new());
+                }
             }
         } else {
+            self.stats.misses.fetch_add(1, Relaxed);
             return reply(StatusCode::NOT_FOUND, Bytes::new());
         };
 
@@ -571,6 +632,7 @@ impl Cache {
                 .is_some_and(|d| d.as_secs() >= asset.modified_secs);
 
         let mut response = if etag_matched || ims_matched {
+            self.stats.not_modified.fetch_add(1, Relaxed);
             reply(StatusCode::NOT_MODIFIED, Bytes::new())
         } else if let Some(enc) = variant {
             let count = enc.body.len();
@@ -591,11 +653,14 @@ impl Cache {
             let size = asset.body.len();
             let (status, body, content_range) = match requested_range(headers, &asset.tag, size) {
                 Selection::Full => (StatusCode::OK, asset.body.clone(), None),
-                Selection::Partial(first, last) => (
-                    StatusCode::PARTIAL_CONTENT,
-                    asset.body.slice(first..=last),
-                    Some(format!("bytes {first}-{last}/{size}")),
-                ),
+                Selection::Partial(first, last) => {
+                    self.stats.partials.fetch_add(1, Relaxed);
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        asset.body.slice(first..=last),
+                        Some(format!("bytes {first}-{last}/{size}")),
+                    )
+                }
                 Selection::Invalid => (
                     StatusCode::RANGE_NOT_SATISFIABLE,
                     Bytes::new(),
@@ -672,17 +737,21 @@ impl Cache {
 
         let size = asset.size as usize;
         let mut response = if etag_matched || ims_matched {
+            self.stats.not_modified.fetch_add(1, Relaxed);
             reply(StatusCode::NOT_MODIFIED, Bytes::new())
         } else {
             let (status, first, count, content_range) =
                 match requested_range(headers, &asset.tag, size) {
                     Selection::Full => (StatusCode::OK, 0u64, asset.size, None),
-                    Selection::Partial(first, last) => (
-                        StatusCode::PARTIAL_CONTENT,
-                        first as u64,
-                        (last - first + 1) as u64,
-                        Some(format!("bytes {first}-{last}/{}", asset.size)),
-                    ),
+                    Selection::Partial(first, last) => {
+                        self.stats.partials.fetch_add(1, Relaxed);
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            first as u64,
+                            (last - first + 1) as u64,
+                            Some(format!("bytes {first}-{last}/{}", asset.size)),
+                        )
+                    }
                     Selection::Invalid => (
                         StatusCode::RANGE_NOT_SATISFIABLE,
                         0,
@@ -743,8 +812,6 @@ enum Selection {
     Invalid,
 }
 
-// Values bigger than the entire cache can only mean out-of-bounds starts,
-// clipped ends or suffixes spanning the full object. Never wrap a length.
 fn decimal(value: &str) -> Option<usize> {
     if value.is_empty() || !value.bytes().all(|c| c.is_ascii_digit()) {
         return None;
@@ -901,7 +968,6 @@ async fn precompressed_sidecars_vary_etags_skip_png_and_preserve_raw_ranges() ->
     let raw = vec![b'A'; 256];
     let dat_path = dir.join("manifest.json");
     std::fs::write(&dat_path, &raw)?;
-    // Valid synthetic .br sidecar (< 256 bytes) and valid RFC 1952 .gz sidecar (ISIZE = 256).
     let br_bytes = b"brotli-sidecar-payload".to_vec();
     std::fs::write(dir.join("manifest.json.br"), &br_bytes)?;
     let mut gz_bytes = vec![
@@ -910,12 +976,10 @@ async fn precompressed_sidecars_vary_etags_skip_png_and_preserve_raw_ranges() ->
     gz_bytes.extend_from_slice(&(raw.len() as u32).to_le_bytes());
     std::fs::write(dir.join("manifest.json.gz"), &gz_bytes)?;
 
-    // Already-compressed .png must ignore any sidecar.
     let png_path = dir.join("tile.png");
     std::fs::write(&png_path, vec![b'P'; 256])?;
     std::fs::write(dir.join("tile.png.br"), b"ignored")?;
 
-    // Large disk-backed bundle:
     let bundle_path = dir.join("world.bundle");
     std::fs::write(&bundle_path, vec![0x77u8; 65_536])?;
 
@@ -930,7 +994,6 @@ async fn precompressed_sidecars_vary_etags_skip_png_and_preserve_raw_ranges() ->
         true,
     )?;
 
-    // 1. Stock client without Accept-Encoding gets exact raw bytes & raw ETag:
     let no_ae = hyper::HeaderMap::new();
     let raw_resp = cache.serve("data/manifest.json", &no_ae, false).await;
     assert_eq!(raw_resp.status(), StatusCode::OK);
@@ -942,7 +1005,6 @@ async fn precompressed_sidecars_vary_etags_skip_png_and_preserve_raw_ranges() ->
         raw
     );
 
-    // 2. Brotli client gets -br ETag & Content-Encoding: br:
     let mut ae_br = hyper::HeaderMap::new();
     ae_br.insert(header::ACCEPT_ENCODING, "gzip, br".parse().unwrap());
     let br_resp = cache.serve("data/manifest.json", &ae_br, false).await;
@@ -955,7 +1017,6 @@ async fn precompressed_sidecars_vary_etags_skip_png_and_preserve_raw_ranges() ->
         br_bytes
     );
 
-    // 3. Raw ETag in If-None-Match does NOT falsely 304 a Brotli request (distinct cache keys!):
     ae_br.insert(header::IF_NONE_MATCH, raw_etag.clone());
     assert_eq!(
         cache
@@ -973,7 +1034,6 @@ async fn precompressed_sidecars_vary_etags_skip_png_and_preserve_raw_ranges() ->
         StatusCode::NOT_MODIFIED
     );
 
-    // 4. Range request with Accept-Encoding: br still serves raw decoded byte slice (206)!
     let mut range_ae = hyper::HeaderMap::new();
     range_ae.insert(header::ACCEPT_ENCODING, "br, gzip".parse().unwrap());
     range_ae.insert(header::RANGE, "bytes=0-9".parse().unwrap());
@@ -991,14 +1051,12 @@ async fn precompressed_sidecars_vary_etags_skip_png_and_preserve_raw_ranges() ->
         10
     );
 
-    // 5. PNG ignores sidecar completely:
     let mut ae_only = hyper::HeaderMap::new();
     ae_only.insert(header::ACCEPT_ENCODING, "br".parse().unwrap());
     let png_resp = cache.serve("art/tile.png", &ae_only, false).await;
     assert!(!png_resp.headers().contains_key(header::CONTENT_ENCODING));
     assert!(!png_resp.headers().contains_key(header::VARY));
 
-    // 6. Large disk-backed bundle attaches FileRange extension without preloading into RAM:
     let large_resp = cache.serve("bundles/world.bundle", &no_ae, false).await;
     assert_eq!(large_resp.status(), StatusCode::OK);
     assert_eq!(large_resp.headers()[header::CONTENT_LENGTH], "65536");

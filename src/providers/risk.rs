@@ -23,7 +23,6 @@ pub enum RiskAction {
     TemporaryRestriction,
 }
 
-/// Normalized observation from local IP intelligence or external reputation providers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct RiskObservation {
     pub proxy: bool,
@@ -32,6 +31,8 @@ pub struct RiskObservation {
     pub tor: bool,
     pub shared_nat_or_mobile: bool,
     pub authorized_qa_tunnel: bool,
+    pub allowlisted: bool,
+    pub denylisted: bool,
     pub known_abuse: bool,
     pub reputation_score: Option<u8>,
     pub confidence: Confidence,
@@ -87,14 +88,14 @@ impl RiskPolicy {
     /// Invariant: VPN, proxy or shared-hosting classification alone NEVER blocks or bans a player.
     pub fn evaluate(&self, ctx: RiskContext) -> RiskDecision {
         let obs = ctx.observation;
-        if ctx.local_abuse_cooldown {
+        if ctx.local_abuse_cooldown || obs.denylisted {
             return RiskDecision {
                 policy_version: self.version,
                 action: RiskAction::TemporaryRestriction,
                 confidence: Confidence::High,
             };
         }
-        if obs.authorized_qa_tunnel {
+        if obs.allowlisted || obs.authorized_qa_tunnel {
             let action = if ctx.failed_logins >= self.failure_threshold {
                 RiskAction::RateLimit
             } else {
@@ -125,10 +126,8 @@ impl RiskPolicy {
                 obs.confidence.max(Confidence::Medium),
             )
         } else if repeated_failures || (high_abuse && obs.shared_nat_or_mobile) {
-            // Shared CGNAT/mobile/university networks degrade to RateLimit rather than blocking neighbors.
             (RiskAction::RateLimit, Confidence::Medium)
         } else if anonymizer || session_anomaly {
-            // Legitimate VPN / proxy / hosting usage without local abuse is observed, never blocked.
             (RiskAction::Observe, obs.confidence.max(Confidence::Low))
         } else {
             (RiskAction::Allow, obs.confidence)
@@ -165,7 +164,6 @@ mod tests {
             assert_eq!(decision.action, RiskAction::Observe);
         }
 
-        // CGNAT / mobile network with elevated IP reputation score degrades to RateLimit, not restriction.
         let cgnat = policy.evaluate(RiskContext {
             observation: RiskObservation {
                 shared_nat_or_mobile: true,
@@ -178,7 +176,6 @@ mod tests {
         });
         assert_eq!(cgnat.action, RiskAction::RateLimit);
 
-        // Authorized WireGuard QA tunnel stays Allow unless local login failures exceed threshold.
         let wg = policy.evaluate(RiskContext {
             observation: RiskObservation {
                 authorized_qa_tunnel: true,

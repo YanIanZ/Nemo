@@ -545,7 +545,7 @@ dependencies = [
 
 [[package]]
 name = "nemo"
-version = "0.9.0-beta"
+version = "0.9.1-beta"
 dependencies = [
  "comfort-core",
  "comfort-security",

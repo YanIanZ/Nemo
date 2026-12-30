@@ -1,5 +1,5 @@
 //! Authoritative TLS certificate validation, expiry tracking, mTLS origin pulls and atomic reload.
-use crate::config::Config;
+use crate::configuration::Config;
 use comfort_security::tls::{AcmeChallengeStore, CertExpiryStatus, TlsCertManager};
 use std::{
     io::{self, Read},
@@ -144,7 +144,6 @@ mod tests {
         assert!(loaded.mtls);
         assert!(loaded.remaining_secs > 0);
 
-        // Verify mTLS requires client certificate signed by pull_ca_path.
         let unauth_client =
             comfort_security::tls::build_secure_client_config(Some(cert.as_bytes())).unwrap();
         let run_handshake = |client_cfg: Arc<tokio_rustls::rustls::ClientConfig>| -> bool {

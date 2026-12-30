@@ -1,5 +1,4 @@
 //! Bounded streaming response bodies for both in-memory shared slices and disk-backed large bundles.
-//! A download retains both per-connection and process-wide slots until Hyper releases the last frame.
 use http_body_util::{BodyExt, Full};
 use hyper::{
     body::{Body as HttpBody, Bytes, Frame, SizeHint},
@@ -181,8 +180,6 @@ impl Body {
             }
         }
         let (parts, full) = response.into_parts();
-        // Full contains at most one already resident buffer. No task, channel,
-        // or per-chunk worker can get ahead of the transport's poll demand.
         let bytes = full.collect().await?.to_bytes();
         let held = Bytes::from_owner(Snapshot {
             _lease: lease,

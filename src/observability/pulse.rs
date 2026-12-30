@@ -1,5 +1,4 @@
-//! Process-local HTTP timing. Comfort's simulation ticks and HTTP latency
-//! have different units of work and must never share a histogram.
+//! Process-local HTTP route timing (Pulse schema 1).
 use hyper::StatusCode;
 use std::{
     sync::atomic::{AtomicU64, Ordering::Relaxed},
@@ -123,6 +122,10 @@ impl Drop for Timer {
             self.route.cancelled.fetch_add(1, Relaxed);
         }
     }
+}
+
+pub(crate) fn selected_bytes_total() -> u64 {
+    PULSE.selected_bytes.load(Relaxed)
 }
 
 pub(crate) fn report() {

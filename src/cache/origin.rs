@@ -1,16 +1,20 @@
-//! Bounded HTTPS / object-storage origin cache with single-flight coalescing and LRU memory eviction.
+//! Bounded HTTPS / object-storage origin cache with single-flight coalescing, warm TLS connection
+//! pooling, LRU memory eviction, `server|` payload-injection guard and hit/miss/eviction metrics.
 use crate::{
     cache::{Asset, FILE},
-    config,
+    configuration,
 };
 use http_body_util::{BodyExt, Empty, Limited};
-use hyper::{body::Bytes, header, Request, StatusCode};
+use hyper::{body::Bytes, client::conn::http1::SendRequest, header, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use std::{
     collections::BTreeMap,
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        atomic::{AtomicU64, Ordering::Relaxed},
+        Arc, Mutex as StdMutex,
+    },
     time::{Duration, Instant, SystemTime},
 };
 use tokio::{
@@ -21,6 +25,8 @@ use tokio::{
 use tokio_rustls::{rustls::pki_types::ServerName, TlsConnector};
 
 const DEFAULT_ORIGIN_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+const IDLE_POOL_CAP: usize = 4;
+const IDLE_POOL_TTL: Duration = Duration::from_secs(25);
 
 struct CachedSlot {
     until: Instant,
@@ -35,15 +41,19 @@ pub struct Origin {
     host: String,
     prefix: String,
     tls: TlsConnector,
+    pool: StdMutex<Vec<(SendRequest<Empty<Bytes>>, Instant)>>,
     slots: BTreeMap<String, Slot>,
     used_bytes: StdMutex<usize>,
     max_bytes: usize,
     permits: Semaphore,
     callers: Semaphore,
+    hits: AtomicU64,
+    misses: AtomicU64,
+    evictions: AtomicU64,
 }
 
 impl Origin {
-    pub fn new(cfg: &config::Origin, local_mode: bool) -> io::Result<Self> {
+    pub fn new(cfg: &configuration::Origin, local_mode: bool) -> io::Result<Self> {
         let host = cfg.host.as_deref().unwrap_or("localhost").to_owned();
         let prefix = cfg
             .prefix
@@ -66,7 +76,7 @@ impl Origin {
             ));
         }
         let ca = match &cfg.ca {
-            Some(path) => Some(crate::tls::read_pem(path, false)?),
+            Some(path) => Some(crate::gateway::tls::read_pem(path, false)?),
             None if !local_mode => None,
             None => {
                 return Err(io::Error::new(
@@ -86,6 +96,7 @@ impl Origin {
             host,
             prefix,
             tls: TlsConnector::from(Arc::new(tls)),
+            pool: StdMutex::new(Vec::new()),
             slots: cfg
                 .keys
                 .iter()
@@ -98,6 +109,9 @@ impl Origin {
                 .clamp(FILE, 64 * 1024 * 1024),
             permits: Semaphore::new(2),
             callers: Semaphore::new(16),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+            evictions: AtomicU64::new(0),
         })
     }
 
@@ -114,6 +128,7 @@ impl Origin {
         if let Some(cached) = &mut *slot {
             if cached.until > now {
                 cached.last_hit = now;
+                self.hits.fetch_add(1, Relaxed);
                 return cached.value.clone().ok_or(StatusCode::NOT_FOUND);
             }
             if let Some(old) = cached.value.take() {
@@ -121,6 +136,7 @@ impl Origin {
             }
         }
         *slot = None;
+        self.misses.fetch_add(1, Relaxed);
         let _permit = self
             .permits
             .try_acquire()
@@ -147,6 +163,37 @@ impl Origin {
                 let _ = self.get(key).await;
             }
         }
+    }
+
+    pub fn sweep_expired(&self) {
+        let now = Instant::now();
+        if let Ok(mut pool) = self.pool.lock() {
+            pool.retain(|(tx, ts)| {
+                !tx.is_closed() && now.saturating_duration_since(*ts) < IDLE_POOL_TTL
+            });
+        }
+        for slot_arc in self.slots.values() {
+            if let Ok(mut guard) = slot_arc.try_lock() {
+                if guard.as_ref().is_some_and(|c| c.until <= now) {
+                    if let Some(mut old) = guard.take() {
+                        if let Some(asset) = old.value.take() {
+                            self.release_bytes(asset.len());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> serde_json::Value {
+        let used = self.used_bytes.lock().map_or(0, |b| *b);
+        serde_json::json!({
+            "hits": self.hits.load(Relaxed),
+            "misses": self.misses.load(Relaxed),
+            "evictions": self.evictions.load(Relaxed),
+            "used_bytes": used,
+            "max_bytes": self.max_bytes,
+        })
     }
 
     #[cfg(test)]
@@ -198,6 +245,7 @@ impl Origin {
                 if let Some(mut c) = guard.take() {
                     if let Some(a) = c.value.take() {
                         *used = used.saturating_sub(a.len());
+                        self.evictions.fetch_add(1, Relaxed);
                     }
                 }
             }
@@ -205,50 +253,110 @@ impl Origin {
         *used = used.saturating_add(needed);
     }
 
+    fn take_pooled_sender(&self) -> Option<SendRequest<Empty<Bytes>>> {
+        let now = Instant::now();
+        let mut pool = self.pool.lock().ok()?;
+        while let Some((tx, ts)) = pool.pop() {
+            if !tx.is_closed() && now.saturating_duration_since(ts) < IDLE_POOL_TTL {
+                return Some(tx);
+            }
+        }
+        None
+    }
+
+    fn return_pooled_sender(&self, tx: SendRequest<Empty<Bytes>>) {
+        if tx.is_closed() {
+            return;
+        }
+        if let Ok(mut pool) = self.pool.lock() {
+            if pool.len() < IDLE_POOL_CAP {
+                pool.push((tx, Instant::now()));
+            }
+        }
+    }
+
+    async fn connect_fresh(
+        &self,
+    ) -> Result<SendRequest<Empty<Bytes>>, Box<dyn std::error::Error + Send + Sync>> {
+        let tcp = TcpStream::connect(self.address).await?;
+        let sni = ServerName::try_from(self.host.clone())?;
+        let tls = self.tls.connect(sni, tcp).await?;
+        let (tx, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
+        tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        Ok(tx)
+    }
+
     async fn fetch(
         &self,
         key: &str,
     ) -> Result<Option<Asset>, Box<dyn std::error::Error + Send + Sync>> {
-        let tcp = TcpStream::connect(self.address).await?;
-        let sni = ServerName::try_from(self.host.clone())?;
-        let tls = self.tls.connect(sni, tcp).await?;
-        let (mut tx, connection) = hyper::client::conn::http1::handshake(TokioIo::new(tls)).await?;
         let host_header = if self.address.port() == 443 {
             self.host.clone()
         } else {
             format!("{}:{}", self.host, self.address.port())
         };
         let uri = format!("{}/{key}", self.prefix);
-        let request = Request::get(uri)
-            .header(header::HOST, host_header)
-            .header(header::CONNECTION, "close")
-            .body(Empty::<Bytes>::new())?;
-        // Drive Hyper alongside the consumer. Cancellation drops both futures.
-        let consume = async {
-            let response = tx.send_request(request).await?;
-            match response.status() {
-                StatusCode::NOT_FOUND => Ok(None),
-                StatusCode::OK if !response.headers().contains_key(header::CONTENT_ENCODING) => {
-                    let modified = response
-                        .headers()
-                        .get(header::LAST_MODIFIED)
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| httpdate::parse_http_date(s).ok())
-                        .unwrap_or_else(SystemTime::now);
-                    let body = Limited::new(response.into_body(), FILE)
-                        .collect()
-                        .await?
-                        .to_bytes();
-                    Ok(Some(Asset::with_modified(body, modified)))
-                }
-                _ => Err("unexpected upstream response".into()),
+        let build_req = || {
+            Request::get(&uri)
+                .header(header::HOST, &host_header)
+                .header(header::CONNECTION, "keep-alive")
+                .body(Empty::<Bytes>::new())
+        };
+
+        let mut sender = if let Some(mut pooled) = self.take_pooled_sender() {
+            if pooled.ready().await.is_ok() {
+                pooled
+            } else {
+                self.connect_fresh().await?
+            }
+        } else {
+            self.connect_fresh().await?
+        };
+        let response = match sender.send_request(build_req()?).await {
+            Ok(resp) => resp,
+            Err(_) => {
+                sender = self.connect_fresh().await?;
+                sender.send_request(build_req()?).await?
             }
         };
-        tokio::pin!(consume);
-        tokio::select! {
-            result = &mut consume => result,
-            result = connection => { result?; consume.await }
+
+        let keep = response
+            .headers()
+            .get(header::CONNECTION)
+            .and_then(|v| v.to_str().ok())
+            .is_none_or(|v| !v.eq_ignore_ascii_case("close"));
+
+        let result = match response.status() {
+            StatusCode::NOT_FOUND => {
+                let _ = Limited::new(response.into_body(), 1024).collect().await;
+                Ok(None)
+            }
+            StatusCode::OK if !response.headers().contains_key(header::CONTENT_ENCODING) => {
+                let modified = response
+                    .headers()
+                    .get(header::LAST_MODIFIED)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| httpdate::parse_http_date(s).ok())
+                    .unwrap_or_else(SystemTime::now);
+                let body = Limited::new(response.into_body(), FILE)
+                    .collect()
+                    .await?
+                    .to_bytes();
+                // Prevent upstream server_data payload injection (migrated from Wureta §5).
+                if body.starts_with(b"server|") {
+                    return Err("upstream discovery payload injection blocked".into());
+                }
+                Ok(Some(Asset::with_modified(body, modified)))
+            }
+            _ => Err("unexpected upstream response".into()),
+        };
+
+        if keep && result.is_ok() {
+            self.return_pooled_sender(sender);
         }
+        result
     }
 }
 
@@ -265,7 +373,7 @@ mod tests {
         std::fs::write(&ca_path, cert).unwrap();
 
         let origin = Origin::new(
-            &config::Origin {
+            &configuration::Origin {
                 address: "127.0.0.1:9443".parse().unwrap(),
                 ca: Some(ca_path),
                 host: None,

@@ -1,7 +1,7 @@
 //! Optional Cloudflare edge integration:
 //! - Trusted `CF-Connecting-IP` and `CF-IPCountry` restoration (strictly gated on trusted proxy peer).
 //! - Server-side Cloudflare Turnstile verification for browser form flows with replay prevention and outage policy.
-use crate::intelligence::routable_external_ip;
+use super::routable_external_ip;
 use comfort_security::proxy::canonicalize_ip;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{body::Bytes, header, HeaderMap, Request};
@@ -72,7 +72,6 @@ impl fmt::Debug for TurnstileConfig {
     }
 }
 
-/// Resolved network identity distinguishing direct socket peer from trusted forwarded client address.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PeerIdentity {
     pub direct_peer: IpAddr,
@@ -89,9 +88,6 @@ impl PeerIdentity {
     }
 }
 
-/// Extracts `CF-Connecting-IP` and optional `CF-IPCountry` ONLY when `peer` is already verified
-/// against the configured Cloudflare `TrustedProxyPolicy`. Fails closed (`None`) on duplicate,
-/// malformed, or spoofed conflicting forwarding headers.
 pub fn extract_cloudflare_client(peer: IpAddr, headers: &HeaderMap) -> Option<PeerIdentity> {
     if headers.contains_key("forwarded") || headers.contains_key("true-client-ip") {
         return None;
@@ -105,7 +101,6 @@ pub fn extract_cloudflare_client(peer: IpAddr, headers: &HeaderMap) -> Option<Pe
     if client_ip.is_unspecified() || client_ip.is_multicast() {
         return None;
     }
-    // If X-Forwarded-For is also present from Cloudflare, disallow multiple XFF header lines.
     if headers.get_all("x-forwarded-for").iter().count() > 1 {
         return None;
     }
@@ -152,7 +147,7 @@ struct ReplayTracker {
 }
 
 impl ReplayTracker {
-    fn reserve(&mut self, tag: [u8; 32], now: Instant) -> bool {
+    fn sweep(&mut self, now: Instant) {
         while let Some(&(front, ts)) = self.order.front() {
             if now.duration_since(ts) > Duration::from_secs(300) {
                 self.order.pop_front();
@@ -161,6 +156,10 @@ impl ReplayTracker {
                 break;
             }
         }
+    }
+
+    fn reserve(&mut self, tag: [u8; 32], now: Instant) -> bool {
+        self.sweep(now);
         if self.seen.contains_key(&tag) {
             return false;
         }
@@ -187,7 +186,6 @@ pub struct TurnstileVerifier {
     rejected: AtomicU64,
     fallbacks: AtomicU64,
     outages: AtomicU64,
-    #[cfg(test)]
     mock_addr: Option<std::net::SocketAddr>,
 }
 
@@ -218,7 +216,6 @@ impl TurnstileVerifier {
                 rejected: AtomicU64::new(0),
                 fallbacks: AtomicU64::new(0),
                 outages: AtomicU64::new(0),
-                #[cfg(test)]
                 mock_addr: None,
             });
         }
@@ -253,6 +250,10 @@ impl TurnstileVerifier {
             .map_err(|_| bad("TLS client config failed"))?)
         .clone();
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let mock_addr = std::env::var("NEMO_QA_MOCK_TURNSTILE")
+            .ok()
+            .and_then(|raw| raw.parse::<std::net::SocketAddr>().ok())
+            .filter(|a| a.ip() == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) && a.port() > 0);
         Ok(Self {
             cfg: cfg.clone(),
             secret: Some(secret),
@@ -265,8 +266,7 @@ impl TurnstileVerifier {
             rejected: AtomicU64::new(0),
             fallbacks: AtomicU64::new(0),
             outages: AtomicU64::new(0),
-            #[cfg(test)]
-            mock_addr: None,
+            mock_addr,
         })
     }
 
@@ -287,6 +287,12 @@ impl TurnstileVerifier {
                 TurnstileMode::Always => true,
                 TurnstileMode::RiskTriggered => risk_requested,
             }
+    }
+
+    pub fn sweep_expired(&self) {
+        if let Ok(mut replays) = self.replays.lock() {
+            replays.sweep(Instant::now());
+        }
     }
 
     pub async fn verify(
@@ -376,7 +382,6 @@ impl TurnstileVerifier {
             .body(Full::new(Bytes::from(body.as_bytes().to_vec())))
             .map_err(|_| ())?;
 
-        #[cfg(test)]
         if let Some(addr) = self.mock_addr {
             let tcp = TcpStream::connect(addr).await.map_err(|_| ())?;
             return self.exchange(tcp, req).await;
@@ -470,7 +475,6 @@ mod tests {
         assert!(id.via_trusted_proxy);
         assert_eq!(id.country_str(), Some("ID"));
 
-        // Duplicate CF-Connecting-IP or conflicting Forwarded fails closed.
         h.append("cf-connecting-ip", "198.51.100.1".parse().unwrap());
         assert!(extract_cloudflare_client(proxy, &h).is_none());
 
@@ -536,7 +540,6 @@ mod tests {
         };
         let ip: IpAddr = "8.8.8.8".parse().unwrap();
 
-        // 1. Valid token passes once, immediate replay is rejected locally without network call!
         let addr_ok = mock_turnstile_server(
             0,
             200,
@@ -561,7 +564,6 @@ mod tests {
             TurnstileOutcome::MissingOrInvalidToken
         );
 
-        // 2. Hostname mismatch rejected!
         let addr_wrong_host =
             mock_turnstile_server(0, 200, r#"{"success":true,"hostname":"other.example"}"#).await;
         let v_host = make(
@@ -576,7 +578,6 @@ mod tests {
             TurnstileOutcome::MissingOrInvalidToken
         );
 
-        // 3. Outage / timeout under RateLimitFallback vs FailClosed!
         let addr_slow1 = mock_turnstile_server(400, 0, "").await;
         let v_fallback = make(
             TurnstileMode::Always,

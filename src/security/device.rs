@@ -2,7 +2,7 @@
 use hyper::StatusCode;
 use rand::RngCore;
 use ring::hmac;
-use std::{collections::HashMap, net::IpAddr, sync::Mutex, time::Instant};
+use std::{collections::HashMap, fmt, net::IpAddr, sync::Mutex, time::Instant};
 
 type Tag = [u8; 32];
 const CAPACITY: usize = 4096;
@@ -22,7 +22,7 @@ pub struct Guard {
 }
 
 impl std::fmt::Debug for Guard {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Guard { .. }")
     }
 }
@@ -31,6 +31,12 @@ fn network(ip: IpAddr) -> Vec<u8> {
     match ip.to_canonical() {
         IpAddr::V4(v) => v.octets().to_vec(),
         IpAddr::V6(v) => v.octets()[..8].to_vec(),
+    }
+}
+
+impl Default for Guard {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -53,8 +59,6 @@ impl Guard {
     }
 
     fn claims(&self, body: &[u8]) -> Vec<Tag> {
-        // At most one independent budget per field. Duplicate aliases cannot
-        // crowd out the other fields. Never tag passwords, tokens or accounts.
         let mut tags = [None; 5];
         let mut add = |name: &str, value: &str| {
             let index = match name.trim().to_ascii_lowercase().as_str() {
@@ -143,6 +147,14 @@ impl Guard {
         self.check_at(ip, form, register, self.start.elapsed().as_secs())
     }
 
+    pub fn sweep_expired(&self) {
+        let now = self.start.elapsed().as_secs();
+        if let Ok(mut state) = self.state.lock() {
+            state.forms.retain(|_, (end, _)| *end > now);
+            state.counts.retain(|_, (end, _)| *end > now);
+        }
+    }
+
     fn check_at(&self, ip: IpAddr, form: &str, register: bool, now: u64) -> Result<(), StatusCode> {
         let mut state = self
             .state
@@ -156,7 +168,6 @@ impl Guard {
         } else {
             (5, 60, 60, 12)
         };
-        // Charge the network first, even when a client changes its cookie or claims.
         state.charge(self.tag(domain, &net), now, ttl, network_limit)?;
         let claims = state
             .forms

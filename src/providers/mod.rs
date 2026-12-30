@@ -1,9 +1,10 @@
-//! Optional security provider layer:
-//! 1. Local IP Intelligence Database (offline CIDRs + built-in CGNAT/private/WireGuard recognition).
-//! 2. ProxyCheck.io v3 adapter (strict timeouts, bounded responses, coalesced TTL cache, circuit breaker, quotas).
-//!
-//! Additional providers (AbuseIPDB, IPQualityScore, MaxMind) implement the same normalized RiskObservation contract when justified.
-use crate::risk::{Confidence, RiskAction, RiskContext, RiskDecision, RiskObservation, RiskPolicy};
+//! Modular security provider architecture:
+//! - Offline `LocalIpDatabase` (CIDR allowlist/denylist/WireGuard/CGNAT/university/proxy rules, SIGHUP reloadable).
+//! - Optional `ProxyCheckProvider` v3 (bounded retry, coalesced TTL cache, circuit breaker, quotas, latency & failure metrics).
+pub mod cloudflare;
+pub mod risk;
+
+use self::risk::{Confidence, RiskAction, RiskContext, RiskDecision, RiskObservation, RiskPolicy};
 use comfort_security::proxy::{canonicalize_ip, IpCidr};
 use http_body_util::{BodyExt, Empty, Limited};
 use hyper::{body::Bytes, header, Request};
@@ -19,7 +20,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering::Relaxed},
-        Arc, Mutex,
+        Arc, Mutex, RwLock,
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -54,6 +55,7 @@ pub struct ProxyCheckSettings {
     pub enabled: bool,
     pub api_key_env: Option<String>,
     pub timeout_ms: u64,
+    pub max_retries: u8,
     pub cache_ttl_seconds: u64,
     pub max_entries: usize,
     pub concurrent: usize,
@@ -67,6 +69,7 @@ impl Default for ProxyCheckSettings {
             enabled: false,
             api_key_env: None,
             timeout_ms: 600,
+            max_retries: 1,
             cache_ttl_seconds: 3600,
             max_entries: 512,
             concurrent: 2,
@@ -79,6 +82,8 @@ impl Default for ProxyCheckSettings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalIpKind {
+    Allowlist,
+    Denylist,
     QaWireguard,
     SharedNat,
     Mobile,
@@ -156,7 +161,6 @@ impl LocalIpDatabase {
         };
         let mut matched = false;
 
-        // Built-in RFC 6598 Carrier-Grade NAT (100.64.0.0/10) detection.
         if let IpAddr::V4(v4) = ip {
             let [a, b, ..] = v4.octets();
             if a == 100 && (64..=127).contains(&b) {
@@ -171,6 +175,8 @@ impl LocalIpDatabase {
                 matched = true;
                 obs.confidence = Confidence::High;
                 match rule.kind {
+                    LocalIpKind::Allowlist => obs.allowlisted = true,
+                    LocalIpKind::Denylist => obs.denylisted = true,
                     LocalIpKind::QaWireguard => obs.authorized_qa_tunnel = true,
                     LocalIpKind::SharedNat | LocalIpKind::Mobile | LocalIpKind::University => {
                         obs.shared_nat_or_mobile = true;
@@ -208,8 +214,6 @@ fn epoch_secs() -> u64 {
         .as_secs()
 }
 
-/// Returns `Some(canonical_ip)` only for routable public IPv4/IPv6 addresses.
-/// Never leaks loopback, RFC 1918, CGNAT, link-local, documentation or ULA addresses externally.
 pub fn routable_external_ip(ip: IpAddr) -> Option<IpAddr> {
     match canonicalize_ip(ip) {
         IpAddr::V4(v4) => {
@@ -237,11 +241,10 @@ pub fn routable_external_ip(ip: IpAddr) -> Option<IpAddr> {
             if v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00 // ULA fc00::/7
-                || (seg0 & 0xffc0) == 0xfe80 // link-local fe80::/10
-                || (seg0 == 0x2001 && seg1 == 0x0db8) // documentation 2001:db8::/32
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+                || (seg0 == 0x2001 && seg1 == 0x0db8)
                 || seg0 == 0x0100
-            // discard 100::/64
             {
                 None
             } else {
@@ -268,6 +271,8 @@ struct ProxyCheckState {
     consecutive_failures: u8,
     circuit_until: Option<Instant>,
     cache_hits: u64,
+    cache_misses: u64,
+    evictions: u64,
     requests: u64,
     errors: u64,
     latency_us_total: u64,
@@ -280,15 +285,15 @@ pub struct ProxyCheckProvider {
     state: Mutex<ProxyCheckState>,
     permits: Semaphore,
     salt: hmac::Key,
-    #[cfg(test)]
     mock_addr: Option<std::net::SocketAddr>,
 }
 
 impl ProxyCheckProvider {
     pub fn new(cfg: &ProxyCheckSettings) -> Result<Option<Self>, ProviderError> {
-        if !(50..=2_000).contains(&cfg.timeout_ms)
+        if !(50..=3_000).contains(&cfg.timeout_ms)
+            || cfg.max_retries > 2
             || !(1..=86_400).contains(&cfg.cache_ttl_seconds)
-            || !(1..=1_024).contains(&cfg.max_entries)
+            || !(1..=16_384).contains(&cfg.max_entries)
             || !(1..=8).contains(&cfg.concurrent)
             || cfg.daily_quota == 0
             || cfg.monthly_quota < cfg.daily_quota
@@ -320,6 +325,10 @@ impl ProxyCheckProvider {
             .map_err(|_| ProviderError::Configuration)?)
         .clone();
         tls.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let mock_addr = std::env::var("NEMO_QA_MOCK_PROXYCHECK")
+            .ok()
+            .and_then(|raw| raw.parse::<std::net::SocketAddr>().ok())
+            .filter(|a| a.ip() == IpAddr::V4(std::net::Ipv4Addr::LOCALHOST) && a.port() > 0);
         Ok(Some(Self {
             cfg: cfg.clone(),
             api_key,
@@ -328,8 +337,7 @@ impl ProxyCheckProvider {
             permits: Semaphore::new(cfg.concurrent),
             salt: hmac::Key::generate(hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
                 .map_err(|_| ProviderError::Configuration)?,
-            #[cfg(test)]
-            mock_addr: None,
+            mock_addr,
         }))
     }
 
@@ -340,16 +348,15 @@ impl ProxyCheckProvider {
         };
         Request::get(path)
             .header(header::HOST, "proxycheck.io")
-            .header(header::USER_AGENT, "Nemo-Security/0.5")
+            .header(header::USER_AGENT, "Nemo-Gateway/0.9")
             .header(header::ACCEPT, "application/json")
             .header(header::CONNECTION, "close")
             .body(Empty::new())
             .map_err(|_| ProviderError::Configuration)
     }
 
-    async fn fetch(&self, ip_text: &str) -> Result<RiskObservation, ProviderError> {
+    async fn fetch_once(&self, ip_text: &str) -> Result<RiskObservation, ProviderError> {
         let request = self.build_request(ip_text)?;
-        #[cfg(test)]
         if let Some(addr) = self.mock_addr {
             let tcp = TcpStream::connect(addr)
                 .await
@@ -373,6 +380,20 @@ impl ProxyCheckProvider {
             .await
             .map_err(|_| ProviderError::Unavailable)?;
         self.exchange(tls, request, ip_text).await
+    }
+
+    async fn fetch(&self, ip_text: &str) -> Result<RiskObservation, ProviderError> {
+        let mut last_err = ProviderError::Unavailable;
+        for attempt in 0..=self.cfg.max_retries {
+            match self.fetch_once(ip_text).await {
+                Ok(obs) => return Ok(obs),
+                Err(ProviderError::Unavailable) if attempt < self.cfg.max_retries => {
+                    last_err = ProviderError::Unavailable;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err)
     }
 
     async fn exchange<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
@@ -433,6 +454,7 @@ impl ProxyCheckProvider {
                     .map(|(k, _)| *k)
                     .ok_or(ProviderError::Busy)?;
                 state.entries.remove(&oldest);
+                state.evictions = state.evictions.saturating_add(1);
             }
             let entry = state.entries.entry(tag).or_insert_with(|| CacheEntry {
                 slot: Default::default(),
@@ -442,7 +464,6 @@ impl ProxyCheckProvider {
             entry.slot.clone()
         };
 
-        // Single-flight lock per IP tag coalesces duplicate concurrent lookups!
         let mut guard = slot.lock().await;
         if let Some((expires_at, cached)) = &*guard {
             if Instant::now() < *expires_at {
@@ -460,6 +481,7 @@ impl ProxyCheckProvider {
         let started = Instant::now();
         {
             let mut state = self.state.lock().map_err(|_| ProviderError::Unavailable)?;
+            state.cache_misses = state.cache_misses.saturating_add(1);
             if state.circuit_until.is_some_and(|until| started < until) {
                 return Err(ProviderError::CircuitOpen);
             }
@@ -512,14 +534,33 @@ impl ProxyCheckProvider {
         result
     }
 
+    pub fn sweep_expired(&self) {
+        let now = Instant::now();
+        if let Ok(mut s) = self.state.lock() {
+            let ttl = Duration::from_secs(self.cfg.cache_ttl_seconds);
+            s.entries.retain(|_, entry| {
+                Arc::strong_count(&entry.slot) > 1
+                    || now.saturating_duration_since(entry.last_access) <= ttl
+            });
+        }
+    }
+
     pub fn metrics(&self) -> serde_json::Value {
         let Ok(s) = self.state.lock() else {
             return serde_json::Value::Null;
         };
+        let failure_rate = if s.requests > 0 {
+            (s.errors as f64) / (s.requests as f64)
+        } else {
+            0.0
+        };
         serde_json::json!({
             "requests": s.requests,
             "cache_hits": s.cache_hits,
+            "cache_misses": s.cache_misses,
+            "evictions": s.evictions,
             "errors": s.errors,
+            "failure_rate": (failure_rate * 10000.0).round() / 10000.0,
             "latency_us_total": s.latency_us_total,
             "daily_used": s.daily_used,
             "monthly_used": s.monthly_used,
@@ -529,7 +570,6 @@ impl ProxyCheckProvider {
     }
 }
 
-/// Parses ProxyCheck.io v3 documented response semantics.
 fn parse_proxycheck_v3(
     ip_text: &str,
     bytes: &[u8],
@@ -568,6 +608,8 @@ fn parse_proxycheck_v3(
         tor,
         shared_nat_or_mobile: false,
         authorized_qa_tunnel: false,
+        allowlisted: false,
+        denylisted: false,
         known_abuse: compromised,
         reputation_score: risk_score,
         confidence,
@@ -578,7 +620,7 @@ fn parse_proxycheck_v3(
 
 pub struct SecurityIntelligence {
     policy: RiskPolicy,
-    local_db: LocalIpDatabase,
+    local_db: RwLock<LocalIpDatabase>,
     proxycheck: Option<ProxyCheckProvider>,
     decisions: [AtomicU64; 5],
 }
@@ -606,10 +648,22 @@ impl SecurityIntelligence {
         })?;
         Ok(Self {
             policy: cfg.policy.clone(),
-            local_db,
+            local_db: RwLock::new(local_db),
             proxycheck,
             decisions: Default::default(),
         })
+    }
+
+    pub fn reload_local_db(&self, path: Option<&Path>) -> io::Result<()> {
+        let next = LocalIpDatabase::load(path)?;
+        *self.local_db.write().unwrap_or_else(|e| e.into_inner()) = next;
+        Ok(())
+    }
+
+    pub fn sweep_expired(&self) {
+        if let Some(ref pc) = self.proxycheck {
+            pc.sweep_expired();
+        }
     }
 
     pub async fn assess(
@@ -621,10 +675,15 @@ impl SecurityIntelligence {
         country_change: bool,
     ) -> RiskDecision {
         let now = epoch_secs();
-        let mut observation = self.local_db.classify(ip, now).unwrap_or_default();
+        let mut observation = self
+            .local_db
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .classify(ip, now)
+            .unwrap_or_default();
 
-        // Only query ProxyCheck on external routable IPs not already exempted as QA WireGuard.
-        if !observation.authorized_qa_tunnel {
+        if !observation.authorized_qa_tunnel && !observation.allowlisted && !observation.denylisted
+        {
             if let Some(provider) = &self.proxycheck {
                 if let Ok(remote) = provider.lookup(ip).await {
                     observation.proxy |= remote.proxy;
@@ -681,6 +740,7 @@ mod tests {
         let mut provider = ProxyCheckProvider::new(&ProxyCheckSettings {
             enabled: true,
             timeout_ms: 200,
+            max_retries: 0,
             daily_quota: 2,
             monthly_quota: 10,
             ..Default::default()
@@ -731,7 +791,6 @@ mod tests {
         assert!(routable_external_ip("8.8.8.8".parse().unwrap()).is_some());
         assert!(routable_external_ip("2606:4700:4700::1111".parse().unwrap()).is_some());
 
-        // CGNAT is classified locally as shared_nat_or_mobile without external calls.
         let db = LocalIpDatabase::default();
         let obs = db.classify("100.64.1.1".parse().unwrap(), 1000).unwrap();
         assert!(obs.shared_nat_or_mobile);
@@ -744,7 +803,7 @@ mod tests {
         let db_path = dir.join("ipdb.json");
         std::fs::write(
             &db_path,
-            r#"[{"cidr":"10.8.0.0/24","kind":"qa_wireguard"},{"cidr":"1.1.1.0/24","kind":"university"}]"#,
+            r#"[{"cidr":"10.8.0.0/24","kind":"qa_wireguard"},{"cidr":"1.1.1.0/24","kind":"university"},{"cidr":"198.51.100.99/32","kind":"denylist"}]"#,
         )
         .unwrap();
         let local_db = LocalIpDatabase::load(Some(&db_path)).unwrap();
@@ -756,9 +815,9 @@ mod tests {
         );
         assert!(
             local_db
-                .classify("1.1.1.9".parse().unwrap(), 10)
+                .classify("198.51.100.99".parse().unwrap(), 10)
                 .unwrap()
-                .shared_nat_or_mobile
+                .denylisted
         );
         std::fs::remove_dir_all(dir).unwrap();
 
@@ -780,7 +839,6 @@ mod tests {
         assert!(!metrics_str.contains("secret_pc_key"));
         assert_eq!(provider.metrics()["cache_hits"], 1);
 
-        // Expire cache entry and verify daily quota protection blocks further spend.
         let slot = provider
             .state
             .lock()
@@ -794,7 +852,6 @@ mod tests {
         slot.lock().await.as_mut().unwrap().0 = Instant::now();
         assert_eq!(provider.lookup(ip).await, Err(ProviderError::QuotaExceeded));
 
-        // HTTP 429 from provider opens circuit breaker immediately.
         let (p429, h429) = mock_proxycheck(429, "{}".into()).await;
         assert_eq!(p429.lookup(ip).await, Err(ProviderError::RateLimited));
         assert_eq!(
