@@ -1,10 +1,12 @@
 """Consolidated 0.9.1-beta qualification preflight and progressive concurrency/soak runner."""
 import argparse
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing
 import gzip
 import hashlib
-from http.client import HTTPSConnection
+from http.client import HTTPException, HTTPSConnection
+import ipaddress
 import json
 import math
 import os
@@ -14,7 +16,6 @@ import shutil
 import signal
 import socket
 import ssl
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -267,88 +268,112 @@ def run_preflight(root, bin_dir, kelp_target=None):
     print(json.dumps(report, indent=2))
 
 
-def run_soak(args):
-    """Run controlled progressive concurrency / soak workload against an authorized isolated loopback or private QA target."""
-    host, port_s = args.target_listen.rsplit(":", 1)
-    ip = socket.gethostbyname(host)
-    if not (
-        ip.startswith("127.")
-        or ip.startswith("10.")
-        or ip.startswith("192.168.")
-        or (ip.startswith("172.") and 16 <= int(ip.split(".")[1]) <= 31)
-    ):
-        raise SystemExit("Refusing soak target outside isolated loopback/RFC1918 QA infrastructure")
+QA_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+))
 
-    port = int(port_s)
+
+def soak_target(address):
+    host, separator, port = address.rpartition(":")
+    if not separator or not host or not port.isdigit() or not 1 <= int(port) <= 65535:
+        raise SystemExit("Expected --target-listen HOST:PORT")
+    ip = ipaddress.IPv4Address(socket.gethostbyname(host))
+    if not any(ip in network for network in QA_NETWORKS):
+        raise SystemExit("Refusing soak target outside isolated loopback/RFC1918 QA infrastructure")
+    return str(ip), int(port)
+
+
+class SoakConnection(HTTPSConnection):
+    """Pin every TCP connect to the checked IP. Keep Host and TLS SNI separate."""
+
+    def __init__(self, target, login_host, context):
+        super().__init__(login_host, target[1], context=context, timeout=8)
+        self.target = target
+        self.tls = context
+
+    def connect(self):
+        with socket.create_connection(self.target, self.timeout) as raw:
+            self.sock = self.tls.wrap_socket(raw, server_hostname=self.host)
+
+
+class Latencies:
+    """Bounded histogram with 64 buckets per doubling of microseconds."""
+
+    def __init__(self):
+        self.buckets = Counter()
+        self.total_us = self.max_us = self.count = 0
+
+    def record(self, us):
+        step = 1 << max(0, us.bit_length() - 7)
+        self.buckets[us | (step - 1)] += 1
+        self.count += 1
+        self.total_us += us
+        self.max_us = max(self.max_us, us)
+
+    def percentile_ms(self, percent):
+        rank = math.ceil(self.count * percent / 100)
+        for upper, count in sorted(self.buckets.items()):
+            rank -= count
+            if rank <= 0:
+                return min(upper, self.max_us) / 1000
+        return None
+
+
+def run_soak(args):
+    """Run only against an isolated, authorized QA endpoint."""
+    if args.duration_secs <= 0 or args.think_ms < 0:
+        raise SystemExit("Duration must be positive and think time nonnegative")
+    target = soak_target(args.target_listen)
     ctx = ssl.create_default_context(cafile=args.ca)
-    stop_at = time.monotonic() + args.duration_secs
-    latencies = []
-    statuses = {}
-    errors = 0
+    latencies = Latencies()
+    statuses = Counter()
     lock = threading.Lock()
 
     def worker(wid):
-        nonlocal errors
-        local_lat = []
-        local_st = {}
+        sent = False
+        headers = {}
+        if args.simulate_trusted_proxy:
+            headers["X-Forwarded-For"] = f"10.254.{wid // 250 + 1}.{wid % 250 + 1}"
         try:
-            # Ramp connection handshakes smoothly so single-proxy loopback QA does not trip pre-TLS connection burst limits
             if wid >= 40:
                 time.sleep(min(2.5, (wid - 39) * 0.035))
-            with closing(HTTPSConnection(args.login_host, port, context=ctx, timeout=8)) as conn:
-                conn.connect()
-                req_on_conn = 0
+            with closing(SoakConnection(target, args.login_host, ctx)) as conn:
+                requests_on_connection = 0
                 while time.monotonic() < stop_at:
-                    if req_on_conn >= 120:
+                    if requests_on_connection >= 120:
                         conn.close()
+                    if conn.sock is None:
+                        requests_on_connection = 0
                         conn.connect()
-                        req_on_conn = 0
-                    headers = {}
-                    if args.simulate_trusted_proxy:
-                        # Distribute synthetic RFC 5737 / RFC 1918 QA client addresses across workers
-                        b2 = (wid // 250) % 250 + 1
-                        b3 = (wid % 250) + 1
-                        headers["X-Forwarded-For"] = f"10.254.{b2}.{b3}"
-                    t0 = time.perf_counter()
+                    started = time.perf_counter_ns()
                     conn.request("POST", "/growtopia/server_data.php", b"", headers)
-                    resp = conn.getresponse()
-                    resp.read()
-                    dt = (time.perf_counter() - t0) * 1000.0
-                    local_lat.append(dt)
-                    local_st[resp.status] = local_st.get(resp.status, 0) + 1
-                    req_on_conn += 1
-                    if resp.will_close:
-                        conn.close()
-                        conn.connect()
-                        req_on_conn = 0
-                    if args.think_ms > 0:
-                        time.sleep(args.think_ms / 1000.0)
-        except Exception:
-            with lock:
-                errors += 1
-        with lock:
-            latencies.extend(local_lat)
-            for k, v in local_st.items():
-                statuses[k] = statuses.get(k, 0) + v
+                    with conn.getresponse() as resp:
+                        resp.read()
+                    elapsed_us = (time.perf_counter_ns() - started) // 1000
+                    with lock:
+                        latencies.record(elapsed_us)
+                        statuses[resp.status] += 1
+                    requests_on_connection += 1
+                    sent = True
+                    if args.think_ms:
+                        time.sleep(args.think_ms / 1000)
+        except (OSError, HTTPException):
+            return "transport_error"
+        return "completed" if sent else "empty"
 
     rss_start = sample_rss_kib(args.pid) if args.pid else None
     fds_start = sample_open_fds(args.pid) if args.pid else None
     t0_wall = time.perf_counter()
+    stop_at = time.monotonic() + args.duration_secs
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-        futures = [pool.submit(worker, i) for i in range(args.concurrency)]
-        for f in futures:
-            f.result()
+        workers = Counter(pool.map(worker, range(args.concurrency)))
     wall_s = time.perf_counter() - t0_wall
     rss_end = sample_rss_kib(args.pid) if args.pid else None
     fds_end = sample_open_fds(args.pid) if args.pid else None
 
-    vals = sorted(latencies)
-    n = len(vals)
-    def pct(p):
-        if not vals:
-            return None
-        return round(vals[max(0, min(n - 1, math.ceil(n * p / 100.0) - 1))], 3)
-
+    n = latencies.count
+    failed = (workers["completed"] != args.concurrency or not n or statuses[200] != n
+              or (fds_start is not None and fds_end > fds_start + 4))
     summary = {
         "mode": "soak",
         "concurrency": args.concurrency,
@@ -356,14 +381,15 @@ def run_soak(args):
         "requests_total": n,
         "rps": round(n / wall_s, 2) if wall_s > 0 else 0.0,
         "status_counts": statuses,
-        "worker_transport_errors": errors,
+        "worker_transport_errors": workers["transport_error"],
+        "empty_workers": workers["empty"],
         "latency_ms": {
-            "mean": round(statistics.fmean(vals), 3) if vals else None,
-            "p50": pct(50),
-            "p95": pct(95),
-            "p99": pct(99),
-            "p99_9": pct(99.9) if n >= 1000 else None,
-            "max": round(vals[-1], 3) if vals else None,
+            "mean": round(latencies.total_us / n / 1000, 3) if n else None,
+            "p50": latencies.percentile_ms(50),
+            "p95": latencies.percentile_ms(95),
+            "p99": latencies.percentile_ms(99),
+            "p99_9": latencies.percentile_ms(99.9) if n >= 1000 else None,
+            "max": latencies.max_us / 1000 if n else None,
         },
         "process_drift": {
             "rss_start_mib": round(rss_start / 1024.0, 2) if rss_start is not None else None,
@@ -373,6 +399,8 @@ def run_soak(args):
         },
     }
     print(json.dumps(summary, indent=2))
+    if failed:
+        raise SystemExit("Soak failed. Check worker, response and file descriptor counts.")
 
 
 def main():
