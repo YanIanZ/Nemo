@@ -1,15 +1,16 @@
-# Remaining release blockers
+# Remaining Qualification & Release Blockers (`0.9.1-beta` -> `1.0.0`)
 
-1. Retest the START alias and failed-entry response in the stock WebView and game client.
-2. Verify two real clients, observer synchronization, authoritative movement,
-   disconnect, restart and reconnect. See [client evidence](docs/CLIENT_QA.md).
-3. Measure authentication tails under sustained load. The reproduced HTTP 408
-   now has a separate control deadline. Kelp can still return zero for busy or denial.
-4. Before public ingress, review deployment permissions, external proxy policy,
-   capacity, certificate supervision, dependency audit and recovery drills.
-5. Verify native refresh payload shape and cookie continuity after full client
-   restart using [the QA procedure](docs/SAVED_LOGIN.md). Coordinate native
-   refresh grant exchange with Kelp before supporting cookieless login.
-6. Exercise concurrent HTTP/2 reset and drain behavior, stock WebView ALPN,
-   hosted CI and equivalent authorized performance workloads. Automated ACME,
-   persistent disk caching and DoH remain disabled.
+All `0.1.0-dev` through `0.9.0-beta` engineering milestones are implemented and locally verified (with `0.1.0-dev` Kelp 0.9 logout N1–N6 also verified on hosted Ubuntu GitHub Actions CI in `YanIanZ/Nemo#1`).
+
+Per Section 13 and Section 15 of the official roadmap, the following owner-gated or external-infrastructure qualification items remain open before cutting `1.0.0`:
+
+1. **Live Cloudflare Edge Qualification (`0.9.1-beta`)**:
+   - Verify Cloudflare proxied TLS, Authenticated Origin Pulls (`origin_pull_ca`), `CDN-Cache-Control` edge hit ratio (`>= 95%` target on repeated `/cache/sha256/` assets and `BYPASS` on `/player/*`), and live server-side Turnstile `siteverify` using an owner-authorized staging zone and Turnstile secret key.
+2. **Live ProxyCheck.io v3 Credentialed Smoke Check (`0.9.1-beta`)**:
+   - Local mock/coalescing/quota/circuit-breaker coverage is complete with zero paid calls. Run a bounded staging check with an owner-supplied `PROXYCHECK_API_KEY` to confirm live v3 account quota headers and fallback behavior.
+3. **Progressive Multi-IP Concurrency & Soak Qualification (`0.9.1-beta`)**:
+   - Execute `tools/qualify_0_9_1.py --mode soak` progressively across `100 -> 500 -> 1,000 -> 2,500 -> 5,000` concurrent connections and `30m / 2h / 8h / 24h` soak durations on isolated, authorized multi-IP Linux QA infrastructure (`docs/QUALIFICATION_0_9_1.md`).
+4. **Stock Client Multi-Platform & Two-Player Visual Sign-Off (`0.9.1-beta`)**:
+   - Paired ENet integration (`tests/kelp_qa.py --observers`) verifies `KELP`/`START` alias resolution, mutual spawn, movement, departure, and late logout across protocols `228` and `230`. Repeat visual verification with two concurrent stock clients in an isolated QA profile (`docs/CLIENT_QA.md`).
+5. **Production Kelp Multi-Node Registry Barrier & Independent Security Review (`1.0.0`)**:
+   - Complete persistent inventory activation barrier coordination in Kelp (`KELP_INTEGRATION.md`) and conduct an independent security review and dependency advisory audit of the final `0.9.1-beta` release candidate.

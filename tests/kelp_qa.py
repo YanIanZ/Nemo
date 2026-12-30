@@ -167,6 +167,10 @@ if __name__ == "__main__":
     parser.add_argument("--webkit-restart", action="store_true",
                         help="macOS 14+ menu-only login across two WebKit processes")
     parser.add_argument("--protocol", choices=["228", "230"], default="228")
-    parser.add_argument("--nemo", type=Path, default=Path("target/debug/nemo"))
+    parser.add_argument(
+        "--nemo",
+        type=Path,
+        default=Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug/nemo",
+    )
     with tempfile.TemporaryDirectory(dir="/tmp") as directory:
         run(Path(directory).resolve(), parser.parse_args())

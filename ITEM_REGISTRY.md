@@ -1,62 +1,54 @@
-# Publishing a custom catalog
+# Custom Item Publication Guide (`nemo-registry`)
 
-Use the admin binary locally on a Unix host. Store the Ed25519 private key
-outside the release directory and outside every public cache. The key file
-is created exclusively with mode 0600. Protect the entire parent tree.
-Use an empty dedicated directory for a new lineage.
+Nemo provides an offline, deterministic custom item publication pipeline (`nemo-registry`) that compiles human-authored JSON item definitions and authorized artwork into an immutable, Ed25519-signed Format 1 release store.
+
+> **Native vs Custom Catalogs**: Format 1 (`NEMO` header + JSON payload) is strictly for opt-in custom clients and Kelp's `ActiveRegistry` SDK. Never serve Format 1 `items.dat` to stock clients expecting legacy binary `items.dat`; see [docs/ITEMS_DAT_PUBLICATION.md](docs/ITEMS_DAT_PUBLICATION.md) for native `items.dat` distribution.
+
+## Ownership & Safety Rules
+
+- **Authorized Assets Only**: Publish only original or explicitly licensed textures, audio, UI, clothing, block, background, and weather resources.
+- **Offline Signing Key**: `nemo-registry keygen` creates an Ed25519 signing key exclusively with mode `0600`. Keep the signing key outside the release directory, outside web roots, and off the live `nemo` HTTPS server (`nemo` requires only the 64-hex `public_key` and `release` SHA-256 pin).
+- **Kelp Gameplay Authority**: Nemo validates asset integrity, dimensions, and stable numeric IDs; Kelp owns item gameplay behaviors, inventory slots, trade permissions, and world activation (`KELP_INTEGRATION.md`).
+
+## Quick Publication Workflow
 
 ```sh
 umask 077
-cargo build --locked --bins --example sync
-D=${CARGO_TARGET_DIR:-target}/debug
-T=$(mktemp -d)
-PK=$("$D/nemo-registry" keygen "$T/signing")
-ID=$("$D/nemo-registry" publish "$T/store" "$T/signing" examples/catalog.json)
-"$D/nemo-registry" verify "$T/store" "$PK" "$ID"
+D="${CARGO_TARGET_DIR:-target}/debug"
+T="$(mktemp -d)"
+
+# 1. Generate an offline Ed25519 keypair (prints 64-char hex public key)
+PK="$("$D/nemo-registry" keygen "$T/signing.key")"
+
+# 2. Compile, validate, and atomically publish a release (prints 64-char release SHA-256)
+REL="$("$D/nemo-registry" publish "$T/store" "$T/signing.key" examples/catalog.json)"
+
+# 3. Independently verify the release signature, manifest, catalog, and all referenced assets
+"$D/nemo-registry" verify "$T/store" "$PK" "$REL"
 ```
 
-Copy the example and adjacent assets into your private authoring directory.
-Replace the synthetic text fixture with authorized artwork for your client.
-A texture is one lowercase filename under assets, without subdirectories.
-Use the sprite pair as client-defined coordinates. Properties are bounded
-strings. Behavior names require a separate Kelp allowlist. They never run
-as code. Validate artwork format and sprite bounds with your own renderer.
+## Validation Guarantees (`Format 1`)
 
-Format 1 accepts up to 32,768 entries, a 4 MiB JSON input, up to 256
-inclusive reserved ranges and up to 1,024 referenced files. Stack limits
-are 1–9,999. Keys use lowercase ASCII letters, digits, underscores, hyphens
-or dots, cannot begin with a dot and must pass Comfort SlugId validation.
-Declare all existing built-in IDs explicitly. Reserve IDs that must never
-be assigned. The example allocates seaweed ID 100. Automatic allocation
-uses the lowest available positive u16 in sorted key order. An explicitly
-assigned ID must be positive. A published key retains its original ID.
-Do not omit old keys or shrink reservations. Increase version for every
-definition change. Set deprecated to true and optionally supply successor.
-Cycles and missing keys are rejected. Kelp approves each replacement
-and performs any inventory change separately.
+During `nemo-registry publish`, the compiler enforces:
 
-## Format and recovery
+1. **Input & Capacity Bounds**: Catalog spec <= `4 MiB`, up to `32,768` items, `256` reserved ID ranges, `1,024` referenced asset files, `4 MiB` per asset, `16 MiB` aggregate release payload, and stack limits `1..=9,999`.
+2. **Stable Identifiers & Monotonic Versions**:
+   - Item keys must be lowercase ASCII (`a-z`, `0-9`, `_`, `-`, `.`), cannot start with `.`, and must pass Comfort `SlugId` validation.
+   - Duplicate keys or duplicate numeric IDs fail compilation.
+   - Automatic allocation assigns the lowest unreserved positive `u16` in sorted key order.
+   - Once published in `state.json`, an item key retains its exact `u16` ID forever, cannot be omitted, cannot shrink reserved ranges, and must increment `version` whenever any definition field changes.
+   - Deprecation (`"deprecated": true`) optionally names a valid non-cyclic `successor`; Kelp approves any inventory migration separately.
+3. **Asset Integrity & PNG Dimension Checks**:
+   - Every referenced texture/resource must reside directly under the adjacent `assets/` directory with a flat lowercase filename and an approved extension (`.png`, `.webp`, `.ogg`, `.wav`, `.json`, `.bin`, `.txt`, `.atlas`, `.dat`).
+   - `.png` assets must carry a valid 8-byte PNG signature and `IHDR` header with positive width and height `1..=4,096` pixels and valid bit depth/color type.
+   - Missing files, zero-byte files, symlinks, unreferenced/missing dependencies, or oversized dimensions abort publication before touching `state.json`.
 
-Nemo v1 items.dat contains ASCII NEMO, little-endian u16 format 1,
-little-endian u32 payload length and canonical compact JSON sorted by ID.
-The manifest binds the SHA-256 of the complete file and every named asset.
-Its exact JSON bytes are signed with Ed25519 and their SHA-256 is the
-release ID. This is an opt-in client format. Never send it to a native
-client expecting the legacy binary. Use the separate items_dat field
-for an authorized native file. No proprietary encoder or assets are included.
+## Atomic Publication, Crash Cleanup & Rollback
 
-A single writer locks .lock. Builds revalidate the full catalog and reuse
-existing identical objects on disk. A complete build syncs new objects
-before atomically replacing state.json. History follows the last published
-version even after rollback. Back up the entire store together while idle,
-including state.json, and keep the signing key separately. Monitor disk
-space. There is no automatic history eviction. Stop publishing before the
-1 MiB state limit and plan a reviewed lineage export.
-
-Inspect history in state.json. Run
-`nemo-registry rollback ROOT PUBLIC_HEX PREVIOUS_ID` to select a verified
-historical version. Change the deployment pin separately after Kelp checks.
-Neither command replaces a running snapshot. If the first publication
-crashes before creating state.json, quarantine that directory and retry in a
-new empty one only after confirming no version was deployed. For a previously
-used store restore a known-good backup. Never reset history to reuse IDs.
+- **Single-Writer Lock & Crash Cleanup**: `publish` acquires `<store>/.lock` (`File::try_lock`), automatically removes any orphaned `.stage-*` or `.next-*` files left by a prior interrupted run, writes content-addressed SHA-256 blobs via `fsync`, and atomically renames `.next-*` over `state.json`. Incomplete artifacts are never visible.
+- **Historical Rollback**:
+  ```sh
+  "$D/nemo-registry" rollback "$T/store" "$PK" "$PREVIOUS_REL"
+  ```
+  `rollback` verifies the target historical release exists in `state.json` and passes full Ed25519 + SHA-256 verification before recording it as active while preserving monotonic ID lineage.
+- **Coordinated Activation**: Updating the store on disk does not mutate a running gateway unannounced. Update `registry.release` in `CONFIG.json` (or sync the replica store), coordinate `ActiveRegistry::activate` in Kelp, and send `SIGHUP` (or roll instances) per [docs/CACHE_INVALIDATION.md](docs/CACHE_INVALIDATION.md).
