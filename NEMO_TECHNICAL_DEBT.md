@@ -1,0 +1,24 @@
+# Engineering debt
+
+* P0. Loopback only. Form cookies bind the browser.
+  5.63 submitted the form cookie. Verify other platforms and session loss.
+  Default to socket peers. Isolate any opt-in loopback proxy. No external listener or remote admin.
+* P0. ShieldEngine::check_connection_admission consumes rate tokens and global
+  utilization. It has no release handle for max_connections_per_ip. Propose
+  an additive try_acquire_connection returning a bounded RAII lease in
+  comfort-security, including mapped IPv6, cap, cancellation and churn tests.
+* P1. TlsCertManager swaps individual PEM pairs. Propose replace_certificate_set
+  for default plus overrides with validate-before-commit, removed-name and
+  concurrent-reader tests. Until then stage a fresh manager in Nemo.
+* Submit each proposal separately using Comfort CONTRIBUTING.md, with bounded
+  allocation evidence, fmt, clippy and workspace tests. No upstream change filed.
+* Comfort core ModuleManager and comfort-net transport do not own a Hyper
+  listener. Keep Tokio scheduling, signals and JoinSet in Nemo. No game engine
+  dependency. Keep Comfort errors internal and use ErrorKind HTTP mappings.
+* HTTP/2 needs multiplexed cancellation, GOAWAY and stock WebView coverage.
+* Sentinel shutdown counters cover the edge. Added handler buckets and SIGUSR1. Still need
+  representative load measurements, fuzzing and restart drills.
+* Kelp listener.rs serializes control transactions and allows ten seconds.
+  Nemo allows 11 seconds per control operation. A registration may persist if the
+  follow-up login times out. No automatic retries. Agree on typed busy outcomes
+  and a cancellation contract before increasing concurrency.

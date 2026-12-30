@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nemo</title>
+{{TURNSTILE_SCRIPT}}
 <style>
   * { box-sizing: border-box; }
   body {
@@ -102,11 +103,11 @@
   <form method="post" action="/player/growid/login/validate">
     <input type="hidden" name="_token" value="{{FORM_TOKEN}}">
     <div class="field">
-      <label for="account">Username</label>
+      <label for="account">GrowID</label>
       <input id="account" name="growId" required minlength="3" maxlength="20"
              autocomplete="username" autocapitalize="none" spellcheck="false"
              pattern="[A-Za-z0-9]{3,20}" aria-describedby="account-hint">
-      <small id="account-hint">3–20 letters or numbers</small>
+      <small id="account-hint">3–20 letters or numbers. We keep the capitalization you register.</small>
     </div>
     <div class="field">
       <label for="password">Password</label>
@@ -115,6 +116,7 @@
              aria-describedby="password-hint">
       <small id="password-hint">At least 12 characters for a new account</small>
     </div>
+    {{TURNSTILE_WIDGET}}
     <div class="actions">
       <button type="submit" name="type" value="log">Log in</button>
       <button type="submit" name="type" value="reg">Create account</button>
@@ -130,7 +132,7 @@
     <p></p>
   </div>
 </main>
-<script>
+<script nonce="{{NONCE}}">
   const forms = document.querySelectorAll("form");
   const waiting = document.querySelector(".waiting");
   let submitting = false;

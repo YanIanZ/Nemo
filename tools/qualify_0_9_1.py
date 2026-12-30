@@ -1,0 +1,409 @@
+"""Consolidated 0.9.1-beta qualification preflight and progressive concurrency/soak runner."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
+import gzip
+import hashlib
+from http.client import HTTPSConnection
+import json
+import math
+import os
+from pathlib import Path
+import select
+import shutil
+import signal
+import socket
+import ssl
+import statistics
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+PROGRESSIVE_TIERS = (100, 500, 1000, 2500, 5000)
+SOAK_PROFILES_SECS = {
+    "30m": 1800,
+    "2h": 7200,
+    "8h": 28800,
+    "24h": 86400,
+}
+
+
+def wait_event(proc, name, timeout_s=10):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        assert select.select([proc.stdout], [], [], 2)[0], f"timeout waiting for {name}"
+        ev = json.loads(proc.stdout.readline())
+        if ev.get("event") == name:
+            return ev
+    raise TimeoutError(name)
+
+
+def make_cert(root, cn="localhost"):
+    cert, key = root / "cert.pem", root / "key.pem"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-nodes",
+            "-days",
+            "1",
+            "-newkey",
+            "rsa:2048",
+            "-subj",
+            f"/CN={cn}",
+            "-addext",
+            f"subjectAltName=DNS:{cn}",
+            "-keyout",
+            key,
+            "-out",
+            cert,
+        ],
+        check=True,
+        stderr=subprocess.PIPE,
+    )
+    key.chmod(0o600)
+    return cert, key
+
+
+def sample_rss_kib(pid):
+    return int(subprocess.check_output(["ps", "-o", "rss=", "-p", str(pid)], text=True).strip())
+
+
+def sample_open_fds(pid):
+    out = subprocess.check_output(["lsof", "-p", str(pid)], text=True)
+    return max(0, len(out.splitlines()) - 1)
+
+
+def run_preflight(root, bin_dir, kelp_target=None):
+    nemo = bin_dir / "nemo"
+    registry = bin_dir / "nemo-registry"
+    cert, key = make_cert(root)
+    checks = {}
+
+    # 1. Signed custom item registry & precompressed sidecar preparation
+    repo_root = Path(__file__).resolve().parents[1]
+    pub_dir = root / "pub"
+    shutil.copytree(repo_root / "examples/assets", pub_dir / "assets")
+    spec = pub_dir / "catalog.json"
+    shutil.copyfile(repo_root / "examples/catalog.json", spec)
+    sign_key = root / "sign.key"
+    pk = subprocess.check_output([registry, "keygen", sign_key], text=True).strip()
+    store = root / "store"
+    rel_id = subprocess.check_output([registry, "publish", store, sign_key, spec], text=True).strip()
+    subprocess.run([registry, "verify", store, pk, rel_id], check=True, stdout=subprocess.DEVNULL)
+    checks["custom_item_registry_publish_verify"] = "PASS"
+
+    # 2. Authorized items.dat, sidecar asset, and large disk-streamed bundle fixtures
+    items_bytes = bytes(range(256)) * 64
+    items_file = root / "items.dat"
+    items_file.write_bytes(items_bytes)
+    checksum = 0x55555555
+    for b in items_bytes:
+        checksum = (((checksum << 5) | (checksum >> 27)) + b) & 0xFFFFFFFF
+
+    manifest_raw = (b'{"qualify":true,"entries":[' + b",".join(b"1" for _ in range(512)) + b"]}")
+    manifest_file = root / "bundle.json"
+    manifest_file.write_bytes(manifest_raw)
+    Path(str(manifest_file) + ".gz").write_bytes(gzip.compress(manifest_raw, compresslevel=9))
+
+    large_bytes = b"Q" * (2 * 1024 * 1024)
+    large_file = root / "world.bundle"
+    large_file.write_bytes(large_bytes)
+
+    ipdb = root / "ipdb.json"
+    ipdb.write_text(json.dumps([{"cidr": "127.0.0.0/8", "kind": "qa_wireguard"}]))
+
+    cfg_path = root / "qualify.json"
+    cfg_path.write_text(
+        json.dumps(
+            dict(
+                deployment_mode="local",
+                security=dict(local_ip_db=str(ipdb)),
+                listen="127.0.0.1:0",
+                game="127.0.0.1:64645",
+                login_host="localhost",
+                certificate=str(cert),
+                private_key=str(key),
+                items_dat=str(items_file),
+                cache={"manifests/bundle.json": str(manifest_file)},
+                large_assets={"bundles/world.bundle": str(large_file)},
+                registry=dict(root=str(store), public_key=pk, release=rel_id),
+            )
+        )
+    )
+    preflight = subprocess.run([nemo, "--check-config", cfg_path], capture_output=True, text=True, check=True)
+    preflight_ev = json.loads(preflight.stdout.strip())
+    assert preflight_ev["event"] == "config_valid" and preflight_ev["mode"] == "local"
+    checks["config_and_tls_preflight"] = "PASS"
+
+    ctx = ssl.create_default_context(cafile=cert)
+    with subprocess.Popen([nemo, cfg_path], stdout=subprocess.PIPE, bufsize=0) as proc:
+        try:
+            ready = wait_event(proc, "ready")
+            port = int(ready["listen"].rsplit(":", 1)[1])
+
+            with closing(HTTPSConnection("localhost", port, context=ctx, timeout=8)) as c:
+                c.connect()
+                # Health and readiness
+                c.request("GET", "/healthz")
+                r = c.getresponse()
+                assert r.status == 200 and r.read() == b"ready"
+                c.request("GET", "/readyz")
+                r = c.getresponse()
+                assert r.status == 200 and r.read() == b"ready"
+                checks["health_and_readiness"] = "PASS"
+
+                # Authorized client discovery
+                c.request("POST", "/growtopia/server_data.php", b"")
+                r = c.getresponse()
+                body = r.read()
+                assert r.status == 200 and body.endswith(b"RTENDMARKERBS1001")
+                checks["authorized_client_discovery"] = "PASS"
+
+                # Authorized items.dat delivery & ETag revalidation
+                c.request("GET", f"/cache/gtps-v26-{checksum}/game/items.dat")
+                r = c.getresponse()
+                etag = r.getheader("ETag")
+                assert r.status == 200 and r.read() == items_bytes
+                c.request("GET", f"/cache/gtps-v26-{checksum}/game/items.dat", headers={"If-None-Match": etag})
+                r = c.getresponse()
+                r.read()
+                assert r.status == 304
+                checks["authorized_items_dat_delivery"] = "PASS"
+
+                # Precompressed sidecar negotiation + stock client raw preservation
+                c.request("GET", "/cache/manifests/bundle.json", headers={"Accept-Encoding": "gzip"})
+                r = c.getresponse()
+                gz_payload = r.read()
+                assert r.status == 200 and r.getheader("Content-Encoding") == "gzip"
+                assert gzip.decompress(gz_payload) == manifest_raw
+                c.request("GET", "/cache/manifests/bundle.json")
+                r = c.getresponse()
+                assert r.status == 200 and r.getheader("Content-Encoding") is None and r.read() == manifest_raw
+                checks["precompressed_sidecar_and_raw_compat"] = "PASS"
+
+                # Download interruption recovery via Range + If-Range
+                c.request("HEAD", "/cache/bundles/world.bundle")
+                r = c.getresponse()
+                r.read()
+                bundle_etag = r.getheader("ETag")
+                assert r.status == 200 and int(r.getheader("Content-Length")) == len(large_bytes)
+                c.request(
+                    "GET",
+                    "/cache/bundles/world.bundle",
+                    headers={"Range": "bytes=1048576-", "If-Range": bundle_etag},
+                )
+                r = c.getresponse()
+                tail = r.read()
+                assert r.status == 206 and len(tail) == 1048576 and tail == large_bytes[1048576:]
+                checks["download_interruption_range_recovery"] = "PASS"
+
+                # Request hygiene & traversal block
+                c.request("GET", "/cache/../cert.pem")
+                r = c.getresponse()
+                r.read()
+                assert r.status == 400
+                checks["request_hygiene_and_traversal_block"] = "PASS"
+
+            # SIGHUP atomic TLS + cache reload
+            proc.send_signal(signal.SIGHUP)
+            rel_ev = wait_event(proc, "tls_reload")
+            assert rel_ev["ok"] is True and rel_ev["zy_cache_reloaded"] is True
+            checks["atomic_tls_and_cache_reload"] = "PASS"
+
+            # SIGUSR1 telemetry
+            proc.send_signal(signal.SIGUSR1)
+            wait_event(proc, "metrics")
+            wait_event(proc, "pulse")
+            checks["sentinel_and_pulse_telemetry"] = "PASS"
+
+            proc.send_signal(signal.SIGTERM)
+            out, _ = proc.communicate(timeout=8)
+            assert proc.returncode == 0
+            assert any(json.loads(line).get("event") == "shutdown" for line in out.splitlines())
+            checks["graceful_sigterm_shutdown"] = "PASS"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    # Optional paired Kelp world entry, login, refresh, logout & two-player check
+    if kelp_target is not None:
+        subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(repo_root / "tests/kelp_qa.py"),
+                str(kelp_target),
+                "--protocol",
+                "230",
+                "--handoff",
+                "--observers",
+                "--nemo",
+                str(nemo),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+        )
+        checks["paired_kelp_login_refresh_logout_and_two_player"] = "PASS"
+    else:
+        checks["paired_kelp_login_refresh_logout_and_two_player"] = "SKIPPED_NO_KELP_TARGET"
+
+    report = {
+        "package": "nemo-0.9.1-beta-qualification-preflight",
+        "version": ready.get("version"),
+        "checks": checks,
+        "deferred_external_gates": [
+            "Live Cloudflare edge CDN/WAF/Turnstile verification (requires owner Cloudflare zone & secret)",
+            "Live ProxyCheck.io v3 reputation lookup (requires owner API key; zero paid calls in CI)",
+            "Progressive 100->5000 multi-IP concurrency & 30m/2h/8h/24h soak on isolated QA network",
+            "Two-player stock client visual avatar rendering & independent third-party security review",
+        ],
+    }
+    print(json.dumps(report, indent=2))
+
+
+def run_soak(args):
+    """Run controlled progressive concurrency / soak workload against an authorized isolated loopback or private QA target."""
+    host, port_s = args.target_listen.rsplit(":", 1)
+    ip = socket.gethostbyname(host)
+    if not (
+        ip.startswith("127.")
+        or ip.startswith("10.")
+        or ip.startswith("192.168.")
+        or (ip.startswith("172.") and 16 <= int(ip.split(".")[1]) <= 31)
+    ):
+        raise SystemExit("Refusing soak target outside isolated loopback/RFC1918 QA infrastructure")
+
+    port = int(port_s)
+    ctx = ssl.create_default_context(cafile=args.ca)
+    stop_at = time.monotonic() + args.duration_secs
+    latencies = []
+    statuses = {}
+    errors = 0
+    lock = threading.Lock()
+
+    def worker(wid):
+        nonlocal errors
+        local_lat = []
+        local_st = {}
+        try:
+            # Ramp connection handshakes smoothly so single-proxy loopback QA does not trip pre-TLS connection burst limits
+            if wid >= 40:
+                time.sleep(min(2.5, (wid - 39) * 0.035))
+            with closing(HTTPSConnection(args.login_host, port, context=ctx, timeout=8)) as conn:
+                conn.connect()
+                req_on_conn = 0
+                while time.monotonic() < stop_at:
+                    if req_on_conn >= 120:
+                        conn.close()
+                        conn.connect()
+                        req_on_conn = 0
+                    headers = {}
+                    if args.simulate_trusted_proxy:
+                        # Distribute synthetic RFC 5737 / RFC 1918 QA client addresses across workers
+                        b2 = (wid // 250) % 250 + 1
+                        b3 = (wid % 250) + 1
+                        headers["X-Forwarded-For"] = f"10.254.{b2}.{b3}"
+                    t0 = time.perf_counter()
+                    conn.request("POST", "/growtopia/server_data.php", b"", headers)
+                    resp = conn.getresponse()
+                    resp.read()
+                    dt = (time.perf_counter() - t0) * 1000.0
+                    local_lat.append(dt)
+                    local_st[resp.status] = local_st.get(resp.status, 0) + 1
+                    req_on_conn += 1
+                    if resp.will_close:
+                        conn.close()
+                        conn.connect()
+                        req_on_conn = 0
+                    if args.think_ms > 0:
+                        time.sleep(args.think_ms / 1000.0)
+        except Exception:
+            with lock:
+                errors += 1
+        with lock:
+            latencies.extend(local_lat)
+            for k, v in local_st.items():
+                statuses[k] = statuses.get(k, 0) + v
+
+    rss_start = sample_rss_kib(args.pid) if args.pid else None
+    fds_start = sample_open_fds(args.pid) if args.pid else None
+    t0_wall = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+        futures = [pool.submit(worker, i) for i in range(args.concurrency)]
+        for f in futures:
+            f.result()
+    wall_s = time.perf_counter() - t0_wall
+    rss_end = sample_rss_kib(args.pid) if args.pid else None
+    fds_end = sample_open_fds(args.pid) if args.pid else None
+
+    vals = sorted(latencies)
+    n = len(vals)
+    def pct(p):
+        if not vals:
+            return None
+        return round(vals[max(0, min(n - 1, math.ceil(n * p / 100.0) - 1))], 3)
+
+    summary = {
+        "mode": "soak",
+        "concurrency": args.concurrency,
+        "duration_secs": round(wall_s, 2),
+        "requests_total": n,
+        "rps": round(n / wall_s, 2) if wall_s > 0 else 0.0,
+        "status_counts": statuses,
+        "worker_transport_errors": errors,
+        "latency_ms": {
+            "mean": round(statistics.fmean(vals), 3) if vals else None,
+            "p50": pct(50),
+            "p95": pct(95),
+            "p99": pct(99),
+            "p99_9": pct(99.9) if n >= 1000 else None,
+            "max": round(vals[-1], 3) if vals else None,
+        },
+        "process_drift": {
+            "rss_start_mib": round(rss_start / 1024.0, 2) if rss_start is not None else None,
+            "rss_end_mib": round(rss_end / 1024.0, 2) if rss_end is not None else None,
+            "fds_start": fds_start,
+            "fds_end": fds_end,
+        },
+    }
+    print(json.dumps(summary, indent=2))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--mode", choices=["preflight", "soak"], default="preflight")
+    parser.add_argument(
+        "--bin-dir",
+        type=Path,
+        default=Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug",
+    )
+    parser.add_argument("--kelp-target", type=Path, default=None)
+    parser.add_argument("--target-listen", default="127.0.0.1:8443")
+    parser.add_argument("--login-host", default="localhost")
+    parser.add_argument("--ca", type=Path, default=None)
+    parser.add_argument("--concurrency", type=int, default=100, choices=PROGRESSIVE_TIERS)
+    parser.add_argument("--duration-secs", type=int, default=10)
+    parser.add_argument("--soak-profile", choices=list(SOAK_PROFILES_SECS), default=None)
+    parser.add_argument("--think-ms", type=int, default=50)
+    parser.add_argument("--simulate-trusted-proxy", action="store_true")
+    parser.add_argument("--pid", type=int, default=None)
+    args = parser.parse_args()
+    if args.soak_profile:
+        args.duration_secs = SOAK_PROFILES_SECS[args.soak_profile]
+    if args.mode == "preflight":
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            run_preflight(Path(tmp).resolve(), args.bin_dir.resolve(), args.kelp_target)
+    else:
+        if args.ca is None:
+            raise SystemExit("--ca is required for --mode soak")
+        run_soak(args)
+
+
+if __name__ == "__main__":
+    main()

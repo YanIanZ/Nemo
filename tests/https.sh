@@ -20,7 +20,7 @@ from pathlib import Path
 path = Path(sys.argv[1])
 (path / "asset").write_bytes(b"synthetic")
 (path / "nemo.json").write_text(json.dumps(dict(
-    items_dat=str(path / "asset"),
+    cache={"gtps-item-dat/123.dat": str(path / "asset")},
     listen="127.0.0.1:0", game="127.0.0.1:64645", login_host="localhost",
     certificate=str(path / "cert.pem"), private_key=str(path / "key.pem"), sni={"nemo.test": dict(
         certificate=str(path / "sni-cert.pem"), private_key=str(path / "sni-key.pem"))})))
@@ -60,9 +60,29 @@ for protocol in 1.1 2; do
     test "$("${curl_qa[@]}" --http"$protocol" -f -X POST -o "$tmp/protocol" -w '%{http_version}' "$url")" = "$protocol"
     cmp "$tmp/expected" "$tmp/protocol"
 done
-for version in 1.2 1.3; do
-    "${curl_qa[@]}" --tlsv"$version" --tls-max "$version" -f -X POST "$url" | cmp "$tmp/expected" -
-done
+# macOS SecureTransport curl may reject --tls-max before making a request.
+python3 - "$tmp" "$port" <<'TLS'
+from http.client import HTTPSConnection
+from pathlib import Path
+import socket, sys, ssl
+root = Path(sys.argv[1])
+with socket.create_connection(("127.0.0.1", int(sys.argv[2])), timeout=5) as plain:
+    plain.sendall(b"GET /player/login/dashboard HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    try:
+        assert not plain.recv(1024).startswith(b"HTTP/")
+    except ConnectionResetError:
+        pass
+for v in (ssl.TLSVersion.TLSv1_2, ssl.TLSVersion.TLSv1_3):
+    ctx = ssl.create_default_context(cafile=root / "cert.pem")
+    ctx.minimum_version = ctx.maximum_version = v
+    conn = HTTPSConnection("localhost", int(sys.argv[2]), context=ctx, timeout=8)
+    try:
+        conn.request("POST", "/growtopia/server_data.php", b"")
+        r = conn.getresponse()
+        assert r.status == 200 and r.read() == (root / "expected").read_bytes()
+    finally:
+        conn.close()
+TLS
 curl --noproxy '*' --resolve "nemo.test:$port:127.0.0.1" \
     --cacert "$tmp/sni-cert.pem" --max-time 8 -fsS -X POST \
     "https://nemo.test:$port/growtopia/server_data.php" >"$tmp/sni"
@@ -71,7 +91,7 @@ test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' "$url")" = 405
 head -c 4097 /dev/zero >"$tmp/large"
 test "$("${curl_qa[@]}" -o /dev/null -w '%{http_code}' --data-binary "@$tmp/large" "$url")" = 413
 base=${url%/growtopia/server_data.php}
-asset_url="$base/cache/gtps-v26-425688850/game/items.dat"
+asset_url="$base/cache/gtps-v26-123/game/items.dat"
 "${curl_qa[@]}" -f -D "$tmp/headers" "$asset_url" | cmp "$tmp/asset" -
 etag=$(awk 'tolower($1)=="etag:" {print $2}' "$tmp/headers" | tr -d '\r')
 test -n "$etag"
@@ -93,14 +113,11 @@ assert body["status"] == "error"
 assert "token" not in body
 PYTEST
 "${curl_qa[@]}" -f "$base/player/validate/close" | rg -Fq 'window.close();'
+test "$("${curl_qa[@]}" -f "$base/healthz")" = "ready"
+test "$("${curl_qa[@]}" -f "$base/readyz")" = "ready"
+test "$("${curl_qa[@]}" -I -o /dev/null -w '%{http_code}' "$base/readyz")" = 200
 python3 - "$port" "$tmp/cert.pem" <<'REUSE'
-import http.client, socket, ssl, sys
-with socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=5) as plain:
-    plain.sendall(b"GET /player/login/dashboard HTTP/1.1\r\nHost: localhost\r\n\r\n")
-    try:
-        assert not plain.recv(1024).startswith(b"HTTP/")
-    except ConnectionResetError:
-        pass
+import http.client, ssl, sys
 conn = http.client.HTTPSConnection("localhost", int(sys.argv[1]), timeout=4,
     context=ssl.create_default_context(cafile=sys.argv[2]))
 conn.connect()

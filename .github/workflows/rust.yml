@@ -10,7 +10,7 @@ concurrency:
 permissions:
   contents: read
 jobs:
-  auth:
+  auth-and-delivery:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -22,13 +22,21 @@ jobs:
       - run: cargo fetch --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --locked
-      - run: cargo build --frozen
-      - run: bash tests/https.sh
+      - run: cargo build --locked --bins --example sync
+      - run: cargo build --frozen --bins --example sync
+      - run: bash tests/https.sh target/debug/nemo
       - run: python3 -B tests/native_control.py target/debug/nemo
+      - run: python3 -B tests/delivery.py target/debug
+      - run: python3 -B tests/range.py target/debug/nemo
+      - run: python3 -B tests/stream.py target/debug/nemo
+      - run: python3 -B tests/pulse.py target/debug/nemo
+      - run: python3 -B tests/origin_qa.py target/debug/nemo
+      - run: python3 -B tests/acceleration.py target/debug/nemo
+      - run: python3 -B tests/reliability.py target/debug
+      - run: python3 -B tools/qualify_0_9_1.py --mode preflight --bin-dir target/debug
       - run: cargo clippy --locked --all-targets --features qa-native-refresh -- -D warnings
       - run: cargo test --locked --features qa-native-refresh
-      - run: cargo build --frozen --features qa-native-refresh
+      - run: cargo build --frozen --features qa-native-refresh --bin nemo
       - run: python3 -B tests/native_control.py target/debug/nemo --qa-native-refresh
 
   kelp:
@@ -38,7 +46,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [late, paired, expiry]
+        suite: [late, paired, expiry, contract]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -60,8 +68,8 @@ jobs:
       - name: Build Nemo from the lockfile
         run: |
           cargo fetch --locked
-          cargo build --frozen
-      - name: N1–N5 with 16 minutes of continuous gameplay
+          cargo build --frozen --bins --example sync
+      - name: N1-N5 with 16 minutes of continuous gameplay
         if: matrix.suite == 'late'
         run: |
           python3 -B kelp/tools/nemo_accept_qa.py kelp/target/debug/kelp-server kelp/target/transport target/debug/nemo --late
@@ -69,9 +77,9 @@ jobs:
         if: matrix.suite == 'paired'
         run: |
           python3 -B tests/kelp_lifecycle.py kelp kelp/target target/debug/nemo
-          cargo build --frozen --features qa-native-refresh
+          cargo build --frozen --features qa-native-refresh --bin nemo
           cp target/debug/nemo target/qa-nemo
-          cargo build --frozen
+          cargo build --frozen --bin nemo
           python3 -B tests/native_logout.py kelp/target target/qa-nemo
           for protocol in 228 230; do
             for mode in direct handoff; do
@@ -87,3 +95,7 @@ jobs:
       - name: Deny the unused ticket after two minutes and retain logout after expiry
         if: matrix.suite == 'expiry'
         run: python3 -B tests/kelp_qa.py kelp/target --protocol 228 --handoff --late-logout
+      - name: Signed release contract v1 with Kelp offline verification
+        if: matrix.suite == 'contract'
+        working-directory: kelp
+        run: python3 -B tools/nemo_contract_qa.py ../target/debug target/transport

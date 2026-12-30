@@ -1,0 +1,8 @@
+{
+  "format": 1,
+  "reserved": [[2,99]],
+  "items": [
+    {"key":"base","id":1,"builtin":true,"category":"block","version":1,"rarity":0,"tradeable":false,"stack":1},
+    {"key":"seaweed","dependencies":["base"],"category":"plant","version":1,"rarity":2,"tradeable":true,"stack":100,"behavior":"plant","texture":"leaf.txt","sprite":[0,0],"properties":{"color":"green"}}
+  ]
+}
