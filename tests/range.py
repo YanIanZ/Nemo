@@ -1,4 +1,5 @@
 """Exercise local and immutable byte ranges with disposable loopback TLS."""
+from contextlib import closing
 import hashlib
 from http.client import HTTPSConnection
 import json
@@ -31,8 +32,20 @@ def run(root, binary):
     cfg = root / "nemo.json"
     cfg.write_text(json.dumps(dict(
         listen="127.0.0.1:0", game="127.0.0.1:64645", login_host="localhost",
-        certificate=str(cert), private_key=str(key), items_dat=str(catalog),
+        certificate=str(cert), private_key=str(key), catalog=dict(distribution="authorized_local"), items_dat=str(catalog),
         cache={"game/a": str(asset)})))
+    authorized = cfg.read_text()
+    for policy in ({}, {"distribution": "authorized_local", "expected_sha256": "0" * 64}):
+        cfg.write_text(json.dumps({**json.loads(authorized), "catalog": policy}))
+        with service([binary, cfg], os.environ) as status:
+            port = int(status["listen"].split(":")[-1])
+            with closing(HTTPSConnection("localhost", port, timeout=5,
+                                 context=ssl.create_default_context(cafile=cert))) as conn:
+                for key in (f"gtps-item-dat/{checksum}.dat", "sha256/" + digest):
+                    conn.request("GET", "/cache/" + key)
+                    resp = conn.getresponse()
+                    assert resp.status == 404 and not resp.read()
+    cfg.write_text(authorized)
     with service([binary, cfg], os.environ) as status:
         port = int(status["listen"].split(":")[-1])
         connection = HTTPSConnection("localhost", port, timeout=5,

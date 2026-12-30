@@ -101,7 +101,7 @@ def run(tmp, args):
         config = tmp / "qa.json"
         config.write_text(json.dumps(dict(
             listen="127.0.0.1:0", game="127.0.0.1:" + port, login_host="localhost", trace_auth=args.trace_auth,
-            certificate=str(cert), private_key=str(key), items_dat=str(catalog),
+            certificate=str(cert), private_key=str(key), catalog=dict(distribution="authorized_local"), items_dat=str(catalog),
             control_socket=str(accounts / "control.sock"))))
         with service([args.nemo, config], env) as edge:
             url = "https://localhost:" + edge["listen"].split(":")[-1]

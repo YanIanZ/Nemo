@@ -33,13 +33,14 @@ import json, subprocess, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 base = json.loads((root / "nemo.json").read_text())
-for change in (dict(listen="0.0.0.0:443"), dict(game="10.8.0.1:17091"),
+for change in (dict(limits={"max_control_requests":0}), dict(limits={"max_control_requests":17}), dict(listen="0.0.0.0:443"), dict(game="10.8.0.1:17091"),
                dict(game="192.0.2.1:17091"), dict(trusted_proxies=["192.0.2.1"])):
     candidate = root / "external.json"
     candidate.write_text(json.dumps({**base, **change}))
     result = subprocess.run([sys.argv[2], "--check-config", candidate], capture_output=True, timeout=5)
     assert result.returncode != 0 and b"invalid QA endpoint configuration" in result.stderr
 PY
+if NEMO_QA_MOCK_PROXYCHECK=127.0.0.1:1 "$bin" --check-config "$tmp/nemo.json" >/dev/null 2>&1; then exit 1; fi
 chmod 644 "$tmp/key.pem"
 if "$bin" --check-config "$tmp/nemo.json" >/dev/null 2>&1; then exit 1; fi
 chmod 600 "$tmp/key.pem"

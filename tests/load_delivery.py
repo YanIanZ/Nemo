@@ -167,7 +167,7 @@ async def wave(root, binary, contexts, count, cap, warm, mix):
         config.write_text(json.dumps(dict(
             listen="127.0.0.1:0", game="127.0.0.1:1", login_host="localhost",
             certificate=str(root/"cert.pem"), private_key=str(root/"key.pem"),
-            items_dat=str(root/"catalog"), cache={"hit": str(root/"asset")},
+            catalog=dict(distribution="authorized_local"), items_dat=str(root/"catalog"), cache={"hit": str(root/"asset")},
             cache_origin=dict(address=f"127.0.0.1:{upstream}",
                               ca=str(root/"cert.pem"), keys=["origin"]))))
         before = resource.getrusage(resource.RUSAGE_CHILDREN)

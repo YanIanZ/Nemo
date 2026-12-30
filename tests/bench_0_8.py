@@ -171,7 +171,7 @@ def run_benchmarks(root, nemo_bin, kelp_dir):
                     login_host="localhost",
                     certificate=str(cert),
                     private_key=str(key),
-                    items_dat=str(items_file),
+                    catalog=dict(distribution="authorized_local"), items_dat=str(items_file),
                     cache={"small/icon.bin": str(small_file)},
                     large_assets={"bundles/large.bundle": str(large_file)},
                     cache_origin=dict(
@@ -539,7 +539,7 @@ def run_benchmarks(root, nemo_bin, kelp_dir):
 
     rusage_after = resource.getrusage(resource.RUSAGE_CHILDREN)
     report = {
-        "version": "0.8.0-alpha",
+        "version": "0.9.1-beta",
         "binary_sha256": hashlib.sha256(nemo_bin.read_bytes()).hexdigest(),
         "binary_size_bytes": nemo_bin.stat().st_size,
         "resources": {

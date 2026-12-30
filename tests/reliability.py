@@ -108,43 +108,49 @@ def run(root, bin_dir):
     )
     assert subprocess.run([nemo, "--check-config", bad_cfg], capture_output=True).returncode != 0
 
-    # 2. Interrupted publication recovery: orphaned .stage-* and .next-* cleaned automatically under .lock,
-    #    and corrupt store bytes fail verification before serving!
-    src_examples = Path(__file__).resolve().parents[1] / "examples"
-    pub_dir = root / "pub"
-    shutil.copytree(src_examples / "assets", pub_dir / "assets")
-    spec = pub_dir / "catalog.json"
-    shutil.copyfile(src_examples / "catalog.json", spec)
-    sign_key = root / "sign.key"
-    pk = subprocess.check_output([registry, "keygen", sign_key], text=True).strip()
-    store = root / "store"
-    store.mkdir()
-    (store / ".stage-interrupted").write_bytes(b"partial-crash-garbage")
-    (store / ".next-interrupted").write_bytes(b"partial-state-garbage")
-    rel_id = subprocess.check_output([registry, "publish", store, sign_key, spec], text=True).strip()
-    assert not (store / ".stage-interrupted").exists()
-    assert not (store / ".next-interrupted").exists()
+    custom = "--custom-items" in sys.argv
+    if custom:
+        # 2. Interrupted publication recovery: orphaned .stage-* and .next-* cleaned automatically under .lock,
+        #    and corrupt store bytes fail verification before serving!
+        src_examples = Path(__file__).resolve().parents[1] / "examples"
+        pub_dir = root / "pub"
+        shutil.copytree(src_examples / "assets", pub_dir / "assets")
+        spec = pub_dir / "catalog.json"
+        shutil.copyfile(src_examples / "catalog.json", spec)
+        sign_key = root / "sign.key"
+        pk = subprocess.check_output([registry, "keygen", sign_key], text=True).strip()
+        store = root / "store"
+        store.mkdir()
+        (store / ".stage-interrupted").write_bytes(b"partial-crash-garbage")
+        (store / ".next-interrupted").write_bytes(b"partial-state-garbage")
+        rel_id = subprocess.check_output([registry, "publish", store, sign_key, spec], text=True).strip()
+        assert not (store / ".stage-interrupted").exists()
+        assert not (store / ".next-interrupted").exists()
 
-    # Corrupting an asset in the replica store prevents Nemo from starting with corrupted content:
-    corrupt_store = root / "corrupt_store"
-    shutil.copytree(store, corrupt_store)
-    manifest = json.loads((corrupt_store / rel_id).read_bytes())
-    asset_hash = next(iter(manifest["assets"].values()))
-    (corrupt_store / asset_hash).write_bytes(b"corrupted-payload")
-    corrupt_cfg = root / "corrupt.json"
-    corrupt_cfg.write_text(
-        json.dumps(
-            dict(
-                listen="127.0.0.1:0",
-                game="127.0.0.1:64645",
-                login_host="localhost",
-                certificate=str(cert),
-                private_key=str(key),
-                registry=dict(root=str(corrupt_store), public_key=pk, release=rel_id),
+        # Corrupting an asset in the replica store prevents Nemo from starting with corrupted content:
+        corrupt_store = root / "corrupt_store"
+        shutil.copytree(store, corrupt_store)
+        manifest = json.loads((corrupt_store / rel_id).read_bytes())
+        asset_hash = next(iter(manifest["assets"].values()))
+        (corrupt_store / asset_hash).write_bytes(b"corrupted-payload")
+        corrupt_cfg = root / "corrupt.json"
+        corrupt_cfg.write_text(
+            json.dumps(
+                dict(
+                    listen="127.0.0.1:0",
+                    game="127.0.0.1:64645",
+                    login_host="localhost",
+                    certificate=str(cert),
+                    private_key=str(key),
+                    registry=dict(root=str(corrupt_store), public_key=pk, release=rel_id),
+                )
             )
         )
-    )
-    assert subprocess.run([nemo, "--check-config", corrupt_cfg], capture_output=True).returncode != 0
+        assert subprocess.run([nemo, "--check-config", corrupt_cfg], capture_output=True).returncode != 0
+
+    else:
+        fixture = root / "manifest.json"
+        fixture.write_text('{"format":1}')
 
     # 3. Degraded operation during Kelp control socket unavailability, mutated disk bundle,
     #    failed SIGHUP cert reload, and Cloudflare proxy misconfiguration:
@@ -164,7 +170,7 @@ def run(root, bin_dir):
                 private_key=str(key),
                 control_socket=str(missing_sock),
                 large_assets={"bundles/live.bundle": str(bundle)},
-                registry=dict(root=str(store), public_key=pk, release=rel_id),
+                **(dict(registry=dict(root=str(store), public_key=pk, release=rel_id)) if custom else dict(cache={"qa/manifest.json": str(fixture)})),
             )
         )
     )
@@ -199,7 +205,7 @@ def run(root, bin_dir):
             # Discovery and signed CDN assets remain 100% available while Kelp control socket is down:
             status, body, _ = req("POST", "/growtopia/server_data.php", b"")
             assert status == 200 and body.endswith(b"RTENDMARKERBS1001")
-            status, body, _ = req("GET", "/cache/registry/manifest.json")
+            status, body, _ = req("GET", "/cache/registry/manifest.json" if custom else "/cache/qa/manifest.json")
             assert status == 200 and json.loads(body)["format"] == 1
             status, _, _ = req("GET", "/cache/missing/does_not_exist.png")
             assert status == 404
@@ -240,7 +246,7 @@ def run(root, bin_dir):
                 proc.kill()
                 proc.wait(timeout=5)
 
-    print("All 0.8.0 degraded-operation, corruption, outage, Cloudflare fail-closed, and reload recovery checks passed")
+    print("Degraded-operation, outage, Cloudflare fail-closed, and reload recovery checks passed")
 
 
 if __name__ == "__main__":

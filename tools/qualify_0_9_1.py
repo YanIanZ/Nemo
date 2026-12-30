@@ -2,7 +2,7 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing
+from contextlib import closing
 import gzip
 import hashlib
 from http.client import HTTPException, HTTPSConnection
@@ -79,34 +79,55 @@ def sample_open_fds(pid):
     return max(0, len(out.splitlines()) - 1)
 
 
-def run_preflight(root, bin_dir, kelp_target=None):
+def run_preflight(root, bin_dir, kelp_target=None, custom_items=False):
     nemo = bin_dir / "nemo"
     registry = bin_dir / "nemo-registry"
     cert, key = make_cert(root)
     checks = {}
-
-    # 1. Signed custom item registry & precompressed sidecar preparation
     repo_root = Path(__file__).resolve().parents[1]
-    pub_dir = root / "pub"
-    shutil.copytree(repo_root / "examples/assets", pub_dir / "assets")
-    spec = pub_dir / "catalog.json"
-    shutil.copyfile(repo_root / "examples/catalog.json", spec)
-    sign_key = root / "sign.key"
-    pk = subprocess.check_output([registry, "keygen", sign_key], text=True).strip()
-    store = root / "store"
-    rel_id = subprocess.check_output([registry, "publish", store, sign_key, spec], text=True).strip()
-    subprocess.run([registry, "verify", store, pk, rel_id], check=True, stdout=subprocess.DEVNULL)
-    checks["custom_item_registry_publish_verify"] = "PASS"
 
-    # 2. Authorized items.dat, sidecar asset, and large disk-streamed bundle fixtures
-    items_bytes = bytes(range(256)) * 64
+    # 1. Custom item policy check (disabled by default; optional --custom-items gate)
+    registry_cfg = {}
+    if custom_items:
+        pub_dir = root / "pub"
+        shutil.copytree(repo_root / "examples/assets", pub_dir / "assets")
+        spec = pub_dir / "catalog.json"
+        shutil.copyfile(repo_root / "examples/catalog.json", spec)
+        sign_key = root / "sign.key"
+        pk = subprocess.check_output([registry, "keygen", sign_key], text=True).strip()
+        store = root / "store"
+        rel_id = subprocess.check_output([registry, "publish", store, sign_key, spec], text=True).strip()
+        subprocess.run([registry, "verify", store, pk, rel_id], check=True, stdout=subprocess.DEVNULL)
+        registry_cfg["registry"] = dict(root=str(store), public_key=pk, release=rel_id)
+        checks["custom_item_registry_publish_verify"] = "PASS"
+    else:
+        disabled_cfg = root / "disabled_custom.json"
+        disabled_cfg.write_text(
+            json.dumps(
+                dict(
+                    listen="127.0.0.1:0",
+                    game="127.0.0.1:64645",
+                    login_host="localhost",
+                    certificate=str(cert),
+                    private_key=str(key),
+                    registry=dict(root="/tmp/r", public_key="00", release="11"),
+                )
+            )
+        )
+        rej = subprocess.run([nemo, "--check-config", disabled_cfg], capture_output=True, text=True)
+        assert rej.returncode != 0
+        checks["custom_items_disabled_by_default"] = "PASS"
+
+    # 2. Authorized read-only official items.dat header fixture, sidecar asset, and large disk-streamed bundle
+    items_bytes = (27).to_bytes(2, "little") + (128).to_bytes(4, "little") + (bytes(range(256)) * 64)
     items_file = root / "items.dat"
     items_file.write_bytes(items_bytes)
+    items_sha = hashlib.sha256(items_bytes).hexdigest()
     checksum = 0x55555555
     for b in items_bytes:
         checksum = (((checksum << 5) | (checksum >> 27)) + b) & 0xFFFFFFFF
 
-    manifest_raw = (b'{"qualify":true,"entries":[' + b",".join(b"1" for _ in range(512)) + b"]}")
+    manifest_raw = b'{"qualify":true,"entries":[' + b",".join(b"1" for _ in range(512)) + b"]}"
     manifest_file = root / "bundle.json"
     manifest_file.write_bytes(manifest_raw)
     Path(str(manifest_file) + ".gz").write_bytes(gzip.compress(manifest_raw, compresslevel=9))
@@ -124,6 +145,15 @@ def run_preflight(root, bin_dir, kelp_target=None):
             dict(
                 deployment_mode="local",
                 security=dict(local_ip_db=str(ipdb)),
+                status_page=dict(enabled=True, service_name="Nemo Qualification"),
+                catalog=dict(
+                    distribution="authorized_local",
+                    expected_version=27,
+                    expected_checksum=checksum,
+                    expected_sha256=items_sha,
+                    supported_client_version="5.63",
+                    require_compatible_for_ready=True,
+                ),
                 listen="127.0.0.1:0",
                 game="127.0.0.1:64645",
                 login_host="localhost",
@@ -132,14 +162,15 @@ def run_preflight(root, bin_dir, kelp_target=None):
                 items_dat=str(items_file),
                 cache={"manifests/bundle.json": str(manifest_file)},
                 large_assets={"bundles/world.bundle": str(large_file)},
-                registry=dict(root=str(store), public_key=pk, release=rel_id),
+                **registry_cfg,
             )
         )
     )
     preflight = subprocess.run([nemo, "--check-config", cfg_path], capture_output=True, text=True, check=True)
     preflight_ev = json.loads(preflight.stdout.strip())
     assert preflight_ev["event"] == "config_valid" and preflight_ev["mode"] == "local"
-    checks["config_and_tls_preflight"] = "PASS"
+    assert preflight_ev["catalog_status"] == "AVAILABLE"
+    checks["config_tls_and_official_catalog_preflight"] = "PASS"
 
     ctx = ssl.create_default_context(cafile=cert)
     with subprocess.Popen([nemo, cfg_path], stdout=subprocess.PIPE, bufsize=0) as proc:
@@ -149,14 +180,18 @@ def run_preflight(root, bin_dir, kelp_target=None):
 
             with closing(HTTPSConnection("localhost", port, context=ctx, timeout=8)) as c:
                 c.connect()
-                # Health and readiness
+                # Health, readiness, and opt-in status endpoint
                 c.request("GET", "/healthz")
                 r = c.getresponse()
                 assert r.status == 200 and r.read() == b"ready"
                 c.request("GET", "/readyz")
                 r = c.getresponse()
                 assert r.status == 200 and r.read() == b"ready"
-                checks["health_and_readiness"] = "PASS"
+                c.request("GET", "/api/status")
+                r = c.getresponse()
+                status_json = json.loads(r.read())
+                assert r.status == 200 and status_json["catalog"]["status"] == "AVAILABLE"
+                checks["health_readiness_and_redacted_status"] = "PASS"
 
                 # Authorized client discovery
                 c.request("POST", "/growtopia/server_data.php", b"")
@@ -210,11 +245,12 @@ def run_preflight(root, bin_dir, kelp_target=None):
                 assert r.status == 400
                 checks["request_hygiene_and_traversal_block"] = "PASS"
 
-            # SIGHUP atomic TLS + cache reload
+            # SIGHUP atomic TLS + cache + catalog reload
             proc.send_signal(signal.SIGHUP)
             rel_ev = wait_event(proc, "tls_reload")
             assert rel_ev["ok"] is True and rel_ev["zy_cache_reloaded"] is True
-            checks["atomic_tls_and_cache_reload"] = "PASS"
+            assert rel_ev["zy_catalog_status"] == "AVAILABLE"
+            checks["atomic_tls_cache_and_catalog_reload"] = "PASS"
 
             # SIGUSR1 telemetry
             proc.send_signal(signal.SIGUSR1)
@@ -232,7 +268,6 @@ def run_preflight(root, bin_dir, kelp_target=None):
                 proc.kill()
                 proc.wait(timeout=5)
 
-    # Optional paired Kelp world entry, login, refresh, logout & two-player check
     if kelp_target is not None:
         subprocess.run(
             [
@@ -268,9 +303,15 @@ def run_preflight(root, bin_dir, kelp_target=None):
     print(json.dumps(report, indent=2))
 
 
-QA_NETWORKS = tuple(ipaddress.ip_network(cidr) for cidr in (
-    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
-))
+QA_NETWORKS = tuple(
+    ipaddress.ip_network(cidr)
+    for cidr in (
+        "127.0.0.0/8",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+    )
+)
 
 
 def soak_target(address):
@@ -372,8 +413,12 @@ def run_soak(args):
     fds_end = sample_open_fds(args.pid) if args.pid else None
 
     n = latencies.count
-    failed = (workers["completed"] != args.concurrency or not n or statuses[200] != n
-              or (fds_start is not None and fds_end > fds_start + 4))
+    failed = (
+        workers["completed"] != args.concurrency
+        or not n
+        or statuses[200] != n
+        or (fds_start is not None and fds_end > fds_start + 4)
+    )
     summary = {
         "mode": "soak",
         "concurrency": args.concurrency,
@@ -412,6 +457,7 @@ def main():
         default=Path(os.environ.get("CARGO_TARGET_DIR", "target")) / "debug",
     )
     parser.add_argument("--kelp-target", type=Path, default=None)
+    parser.add_argument("--custom-items", action="store_true")
     parser.add_argument("--target-listen", default="127.0.0.1:8443")
     parser.add_argument("--login-host", default="localhost")
     parser.add_argument("--ca", type=Path, default=None)
@@ -426,7 +472,7 @@ def main():
         args.duration_secs = SOAK_PROFILES_SECS[args.soak_profile]
     if args.mode == "preflight":
         with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
-            run_preflight(Path(tmp).resolve(), args.bin_dir.resolve(), args.kelp_target)
+            run_preflight(Path(tmp).resolve(), args.bin_dir.resolve(), args.kelp_target, args.custom_items)
     else:
         if args.ca is None:
             raise SystemExit("--ca is required for --mode soak")

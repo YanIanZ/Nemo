@@ -2,8 +2,13 @@ name: Rust gateway
 on:
   pull_request:
   push:
-    branches: [main, integration/roadmap-0.9-kelp]
+    branches: [main, integration/roadmap-0.9-kelp, engineering/comfort-1.7-gateway]
   workflow_dispatch:
+    inputs:
+      registry_qa:
+        description: "Isolated legacy custom-items regression only (requires separate authorization)"
+        type: boolean
+        default: false
 concurrency:
   group: nemo-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -23,11 +28,10 @@ jobs:
       - run: cargo fetch --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --locked --bins --example sync
-      - run: cargo build --frozen --bins --example sync
+      - run: cargo build --locked --bins
+      - run: cargo build --frozen --bins
       - run: bash tests/https.sh target/debug/nemo
       - run: python3 -B tests/native_control.py target/debug/nemo
-      - run: python3 -B tests/delivery.py target/debug
       - run: python3 -B tests/range.py target/debug/nemo
       - run: python3 -B tests/stream.py target/debug/nemo
       - run: python3 -B tests/pulse.py target/debug/nemo
@@ -47,7 +51,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [late, paired, expiry, contract]
+        suite: ${{ fromJSON(inputs.registry_qa && '["late","paired","expiry","matrix","contract"]' || '["late","paired","expiry","matrix"]') }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -69,7 +73,7 @@ jobs:
       - name: Build Nemo from the lockfile
         run: |
           cargo fetch --locked
-          cargo build --frozen --bins --example sync
+          cargo build --frozen --bins
       - name: N1-N5 with 16 minutes of continuous gameplay
         if: matrix.suite == 'late'
         run: |
@@ -97,7 +101,17 @@ jobs:
       - name: Deny the unused ticket after two minutes and retain logout after expiry
         if: matrix.suite == 'expiry'
         run: python3 -B tests/kelp_qa.py kelp/target --protocol 228 --handoff --late-logout
+      - name: Paired A-Z with disposable loopback infrastructure
+        if: matrix.suite == 'matrix'
+        run: python3 -B tests/kelp_integration_matrix.py kelp kelp/target target/debug/nemo
+      - name: Build separately authorized legacy fixtures
+        if: matrix.suite == 'contract' && inputs.registry_qa
+        run: |
+          cargo build --frozen --features custom-items --bins --example sync
+          cargo test --frozen --features custom-items --test registry
+          python3 -B tests/delivery.py target/debug
+          python3 -B tests/reliability.py target/debug --custom-items
       - name: Signed release contract v1 with Kelp offline verification
-        if: matrix.suite == 'contract'
+        if: matrix.suite == 'contract' && inputs.registry_qa
         working-directory: kelp
         run: python3 -B tools/nemo_contract_qa.py ../target/debug target/transport

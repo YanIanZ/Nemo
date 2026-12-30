@@ -17,8 +17,13 @@ from tools import qualify_0_9_1 as qa
 class SoakTests(unittest.TestCase):
     def setUp(self):
         self.args = SimpleNamespace(
-            target_listen="127.0.0.1:8443", login_host="qa.invalid", ca=None,
-            concurrency=1, duration_secs=1, pid=None, think_ms=50,
+            target_listen="127.0.0.1:8443",
+            login_host="qa.invalid",
+            ca=None,
+            concurrency=1,
+            duration_secs=1,
+            pid=None,
+            think_ms=50,
             simulate_trusted_proxy=False,
         )
 
